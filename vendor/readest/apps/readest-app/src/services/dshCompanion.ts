@@ -3,12 +3,12 @@ import type { FoliateView } from '@/types/view';
 import type { BookDoc } from '@/libs/document';
 import type { TextSelection } from '@/utils/sel';
 import { companionChannel, type BookPoint, type BookRange, type BookRequest, type ReadingLocation, type ReadingSnapshot } from '@dsh-reader/protocol';
-import { furthestPoint, readFurthestPoint, saveFurthestPoint } from '@dsh-reader/reading-progress';
+import { compareBookPoints, furthestPoint, readFurthestPoint, saveFurthestPoint } from '@dsh-reader/reading-progress';
 import { clipBookRanges, mergeBookRanges } from '@dsh-reader/reading-ranges';
-import { chapterNumberOf } from '@dsh-reader/chapter-numbers';
 import { novelError } from '@dsh-reader/novel-errors';
 import { comparable, createBookText, extractBookText, textOffset } from './dshBookText';
 import { readVisitedRanges, saveVisitedRanges } from './novel/readingLedger';
+import { absoluteOffset, chapterIndexAt, progressAt } from './novel/readingWindow';
 import { isDshReader } from './dshReader';
 
 export function isDshCompanionHost() {
@@ -50,6 +50,7 @@ export function connectDshBook(book: Pick<Book, 'hash' | 'title'>, doc: BookDoc,
   let version = doc.novelIndex?.version ?? 0;
   let visited = readVisitedRanges(book.hash, version);
   const pendingReadings = new Set<Promise<Recorded | undefined>>();
+  const queries = new Map<string, AbortController>();
 
   async function mapRange(raw: RawRange): Promise<BookRange | undefined> {
     const view = getView();
@@ -103,7 +104,7 @@ export function connectDshBook(book: Pick<Book, 'hash' | 'title'>, doc: BookDoc,
     const tail = await lastCharacter(end);
     const first = await text.chapterAt(start), last = await text.chapterAt(tail);
     return { start, end, ranges, chapter: first?.title ?? '正文',
-      ...(first ? { chapter_id: first.chapter_id, chapter_number: chapterNumberOf(first.title), volume_title: first.volume_title } : {}),
+      ...(first ? { chapter_id: first.chapter_id, chapter_number: first.chapter_number, volume_title: first.volume_title } : {}),
       ...(last && last.chapter_id !== first?.chapter_id ? { endChapter: last.title, end_chapter_id: last.chapter_id } : {}),
       chapterSource: last?.start ?? first?.start ?? start,
       firstParagraph: await text.paragraphNumber(start), lastParagraph: await text.paragraphNumber(tail) };
@@ -209,7 +210,15 @@ export function connectDshBook(book: Pick<Book, 'hash' | 'title'>, doc: BookDoc,
       if (explicit) selection = await quotedSelection(ranges);
       else if (ranges.length) currentSelectionRanges = ranges;
     }
+    const currentIndex = chapterIndexAt(index, current.start);
+    const next = index.chapters[currentIndex + 1];
+    const boundaryIndex = chapterIndexAt(index, spoilerBoundary);
+    const readableChapters = boundaryIndex + Number(compareBookPoints(index.chapters[boundaryIndex]!.start, spoilerBoundary) < 0);
     return { ...(quote ?? current), title: book.title.slice(0, 240), reading: current,
+      bookStructure: index.bookStructure, totalChars: index.totalChars, sectionStarts: index.sections.map(section => section.start),
+      progress: progressAt(index, current.end), readableChapters, totalChapters: index.chapters.length,
+      previous_id: index.chapters[currentIndex - 1]?.chapter_id, next_id: next && currentIndex + 1 < readableChapters ? next.chapter_id : undefined,
+      unrestrictedNextId: next?.chapter_id, isLookingBack: absoluteOffset(index, current.end) < absoluteOffset(index, spoilerBoundary),
       visibleRanges: quote?.visibleRanges ?? current.ranges, indexVersion: index.version, spoilerBoundary,
       visitedRanges: mergeBookRanges([...savedVisits, ...records.flatMap((value) => value.visited), ...current.ranges!]),
       ...(currentSelectionRanges ? { currentSelectionRanges } : {}),
@@ -224,15 +233,20 @@ export function connectDshBook(book: Pick<Book, 'hash' | 'title'>, doc: BookDoc,
       void snapshot(undefined, request.quoteSnapshot).catch(() => undefined)
         .then((value) => { if (!disposed) send({ type: 'book-snapshot-reply', book: book.hash, id: request.id, value }); });
     }
+    if (request.type === 'book-query-cancel') queries.get(request.id)?.abort();
     if (request.type === 'book-query') {
-      void text.answer(request as BookRequest).catch(() => novelError('TEXT_READ_FAILED',
+      const controller = new AbortController();
+      queries.set(request.id, controller);
+      void text.answer(request as BookRequest, controller.signal).catch(() => novelError('TEXT_READ_FAILED',
         '读取正文时发生内部错误，尚不能确认具体损坏位置。', '请重新打开本书后重试；仍失败时检查书籍文件。'))
-        .then((value) => { if (!disposed) send({ type: 'book-reply', book: book.hash, id: request.id, value }); });
+        .then((value) => { if (!disposed && !controller.signal.aborted) send({ type: 'book-reply', book: book.hash, id: request.id, value }); })
+        .finally(() => queries.delete(request.id));
     }
   };
   window.addEventListener('message', onMessage);
   return { record, dispose() {
     disposed = true;
+    for (const query of queries.values()) query.abort();
     if (registeredView && selectionSnapshots.get(registeredView) === snapshot) selectionSnapshots.delete(registeredView);
     window.removeEventListener('message', onMessage);
     send({ type: 'closed', book: book.hash });

@@ -51,15 +51,16 @@ describe('convertTxtToEpubWithFallback', () => {
       constructor() { instance = this; }
     });
     const onProgress = vi.fn();
-    const pending = convertTxtToEpubWithFallback({ file: makeFile('book.txt', 1024), onProgress });
+    const pending = convertTxtToEpubWithFallback({ file: makeFile('book.txt', 1024), onProgress, prefetchText: true });
+    expect(instance.postMessage.mock.calls[0]?.[0].payload.prefetchText).toBe(true);
     expect(instance.postMessage.mock.calls[0]?.[0].payload.onProgress).toBeUndefined();
     instance.onmessage!({ data: { type: 'progress', payload: { completed: 10, total: 20 } } });
     expect(onProgress).toHaveBeenCalledWith({ completed: 10, total: 20 });
     expect(instance.terminate).not.toHaveBeenCalled();
     instance.onmessage!({ data: { type: 'success', payload: {
-      epubBuffer: new ArrayBuffer(2), name: 'book.epub', bookTitle: 'Book', chapterCount: 20, language: 'zh',
+      epubBuffer: new ArrayBuffer(2), name: 'book.epub', bookTitle: 'Book', chapterCount: 20, language: 'zh', precomputedSections: [],
     } } });
-    expect((await pending).chapterCount).toBe(20);
+    expect(await pending).toMatchObject({ chapterCount: 20, precomputedSections: [] });
     expect(instance.terminate).toHaveBeenCalledOnce();
     expect(mockConvert).not.toHaveBeenCalled();
   });

@@ -89,6 +89,12 @@ async function begin(protectedReading = true) {
   assert.equal(decision.kind, 'enter');
   const text = contextText({ agent: { session } });
   assert(!text.includes('【正文标记'), 'Text was automatically injected');
+  const dashboard = JSON.parse(text.slice('小说阅读快照 '.length));
+  assert.equal(dashboard.current.chapter_id, snapshot.reading.chapter_id);
+  assert.equal(dashboard.book_structure, snapshot.bookStructure);
+  assert.equal(dashboard.spoiler_protection, protectedReading);
+  assert.equal(dashboard.progress, snapshot.progress);
+  assert(!/"(?:book|owner|indexVersion|section|offset|baseline|target)":/.test(text));
   append('user/message', { source: { kind: 'runtime-context' }, content: [{ type: 'text', text }] });
   return snapshot;
 }
@@ -169,6 +175,11 @@ try {
   assert.equal(firstBatch.next_call.when, 'next_turn');
   const blocked = await call('read_current');
   assert.equal(blocked.budget.returned_chars, 0);
+  const matches = await call('search_book', { query: ['正文标记CH1', '正文标记CH8'], max_matches: 2 });
+  assert.equal(matches.matches.length, 2);
+  assert(matches.matches.every(hit => hit.chapter_number === 1));
+  assert.equal(matches.budget.remaining_chars, 0);
+  assert.equal(matches.budget.returned_chars, 0);
   finish();
   assert.equal(JSON.stringify(bridge.state(session.id).covered), checkpointBeforeManualRead);
   await stopPump(); await post('close');
@@ -179,7 +190,8 @@ try {
   assert.equal(remainder.stop_reason, 'completed');
   const combined = [...firstBatch.chapters, ...remainder.chapters].map((chapter) => chapter.text).join('');
   assert.equal(normalize(combined), normalize(chapters.slice(0, 4).join('')));
-  const invalid = await call('read_chapters', { start: '第一章' });
+  assert.equal((await call('read_chapters', { start: '第一章', max_chars: 30 })).chapters[0].chapter_number, 1);
+  const invalid = await call('read_chapters', { start: '不是章号' });
   assert.equal(invalid.error.code, 'INVALID_ARGUMENTS');
   const spoiler = await call('read_chapters', { start: 8 });
   assert.equal(spoiler.stop_reason, 'spoiler_limit');
@@ -217,7 +229,8 @@ try {
   await frame.getByRole('button', { name: '导入书籍', exact: true }).first().click();
   const tinyChooser = page.waitForEvent('filechooser');
   await frame.getByText('从本地文件导入', { exact: true }).click();
-  const tiny = Array.from({ length: 8 }, (_, i) => '第' + (i + 1) + '章 短章\n\n' + '这是跨文件双页定位的测试正文。'.repeat(5)).join('\n\n');
+  const tiny = Array.from({ length: 8 }, (_, i) => (i < 4 ? '第一卷' : '第二卷') + ' 第' + (i % 4 + 1) + '章 短章\n\n' +
+    (i < 4 ? '早春' : '后卷秘语') + '这是跨文件双页定位的测试正文。'.repeat(5)).join('\n\n');
   await (await tinyChooser).setFiles({ name: '跨文件可见范围.txt', mimeType: 'text/plain', buffer: Buffer.from(tiny) });
   await frame.getByText('跨文件可见范围', { exact: true }).first().click();
   await frame.locator('foliate-view').waitFor();
@@ -225,6 +238,15 @@ try {
     key.startsWith('dsh.novel-reader.furthest.') && !key.endsWith(old)), oldBook);
   identity.book = await page.evaluate((old) => Object.keys(localStorage).find((key) =>
     key.startsWith('dsh.novel-reader.furthest.') && !key.endsWith(old)).slice('dsh.novel-reader.furthest.'.length), oldBook);
+  await post('hello', { indexVersion: (await ask('book-snapshot')).indexVersion }); startPump();
+  await begin();
+  assert.equal((await call('search_book', { query: '后卷秘语' })).returned_matches, 0);
+  finish(); await begin(false);
+  const volumes = await call('novel_chapters', { mode: 'volumes' });
+  assert.deepEqual(volumes.volumes.map(v => v.chapter_count), [4, 4]);
+  assert.equal((await call('search_book', { query: '后卷秘语' })).returned_matches, 4);
+  finish(); await stopPump(); await post('close');
+  results.push({ case: 'volume-search', protectedCount: 0, unrestrictedCount: 4 });
   let spreadVerified = false;
   for (let i = 0; i < 5; i++) {
     const visible = await frame.locator('foliate-view').evaluate((view) => view.renderer.getVisibleRanges().map((item) => item.index));
@@ -238,6 +260,27 @@ try {
     await frame.locator('foliate-view').evaluate((view) => view.next());
   }
   assert(spreadVerified, 'No cross-file spread was validated');
+  const known = [identity.book, oldBook];
+  await page.goto(url);
+  await frame.getByRole('button', { name: '导入书籍', exact: true }).first().click();
+  const plainChooser = page.waitForEvent('filechooser');
+  await frame.getByText('从本地文件导入', { exact: true }).click();
+  await (await plainChooser).setFiles({ name: '长篇无分章.txt', mimeType: 'text/plain',
+    buffer: Buffer.from('前'.repeat(25000) + '中点的玉簪' + '后'.repeat(25000)) });
+  await frame.getByText('长篇无分章', { exact: true }).first().click();
+  const newHash = ids => Object.keys(localStorage).filter(key => key.startsWith('dsh.novel-reader.furthest.'))
+    .map(key => key.slice('dsh.novel-reader.furthest.'.length)).find(id => !ids.includes(id));
+  await page.waitForFunction(newHash, known);
+  identity.book = await page.evaluate(newHash, known);
+  await post('hello', { indexVersion: (await ask('book-snapshot')).indexVersion }); startPump();
+  const plain = await begin();
+  assert.equal(plain.bookStructure, 'unsectioned');
+  assert.equal((await call('search_book', { query: '中点的玉簪' })).total_matches, 0);
+  finish(); await begin(false);
+  assert((await call('read_chapters', { progress: 0.5 })).chapters.some(ch => ch.text.includes('中点的玉簪')));
+  assert.equal((await call('search_book', { query: '玉簪' })).returned_matches, 1);
+  finish(); await stopPump(); await post('close');
+  results.push({ case: 'unsectioned-progress-search', middleFound: true, spoilerBoundaryChecked: true });
   assert.deepEqual(errors, []);
   await page.screenshot({ path: join(output, 'reader.png') });
   await writeFile(join(output, 'report.json'), JSON.stringify({ tools: [...tools.keys()], results, errors,

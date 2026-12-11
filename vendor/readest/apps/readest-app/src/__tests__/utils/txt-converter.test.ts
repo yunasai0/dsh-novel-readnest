@@ -69,7 +69,14 @@ describe('TxtToEpubConverter', () => {
     const streamed = converter as unknown as { convertLargeFile: typeof converter.convert };
     for (const result of [await converter.convert(options), await streamed.convertLargeFile(options)]) {
       expect(result.chapterCount).toBe(2);
-      const source = Object.values(result.prefetchedText ?? {}).join('');
+      const { ZipReader, BlobReader, TextWriter } = await import('@zip.js/zip.js');
+      const archive = new ZipReader(new BlobReader(result.file));
+      let source = '';
+      try {
+        for (const entry of await archive.getEntries()) {
+          if (!entry.directory && entry.filename.endsWith('.xhtml')) source += await entry.getData(new TextWriter());
+        }
+      } finally { await archive.close(); }
       expect(source).toContain('第1章 渡口');
       expect(source).toContain(line.trim());
       expect(source).toContain('引文包含标点：“等我。”');

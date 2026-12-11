@@ -57,21 +57,11 @@ const convertTxtToEpubInWorker = async (options: ConvertTxtToEpubOptions) => {
           return;
         }
 
-        const {
-          epubBuffer,
-          name,
-          bookTitle,
-          chapterCount,
-          language: detectedLanguage,
-          prefetchedText,
-        } = event.data.payload;
+        const { epubBuffer, name, ...metadata } = event.data.payload;
         cleanup();
         resolve({
           file: new File([epubBuffer], name, { type: 'application/epub+zip' }),
-          bookTitle,
-          chapterCount,
-          language: detectedLanguage,
-          ...(prefetchedText ? { prefetchedText } : {}),
+          ...metadata,
         });
       };
 
@@ -105,7 +95,7 @@ export const convertTxtToEpubWithFallback = async (options: ConvertTxtToEpubOpti
   const os = typeof navigator !== 'undefined' ? getOSPlatform() : 'unknown';
   const shouldBypassWorker =
     (os === 'ios' && options.file.size > LARGE_TXT_WORKER_BYPASS_BYTES) ||
-    typeof Worker === 'undefined';
+    typeof Worker === 'undefined' || !(options.file instanceof File);
   if (shouldBypassWorker) {
     return await convertTxtToEpubOnMainThread(options);
   }

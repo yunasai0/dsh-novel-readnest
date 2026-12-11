@@ -122,6 +122,8 @@ export type BookMediaSource =
   | { path: string; entry: string };
 
 export interface BookDoc {
+  /** Import-only metadata in spine order. Consumed or discarded when the v3 index is ready. */
+  precomputedNovelSections?: import('@/services/novel/sectionIndex').PrecomputedNovelSection[];
   novelIndex?: import('@/services/novel/novelIndex').NovelIndex;
   /** A failed optional text index applies only to this open document. */
   novelIndexUnavailable?: string;
@@ -631,9 +633,11 @@ export class DocumentLoader {
         return { book: await makeHtmlBook(this.file), format: 'HTML' };
       }
       if (this.isTxt()) {
-        const { TxtToEpubConverter } = await import('@/utils/txt');
-        const { file: epubFile } = await new TxtToEpubConverter().convert({ file: this.file });
-        return await new DocumentLoader(epubFile).open();
+        const { convertTxtToEpubWithFallback } = await import('@/utils/txt-worker');
+        const converted = await convertTxtToEpubWithFallback({ file: this.file, prefetchText: true });
+        const loaded = await new DocumentLoader(converted.file).open();
+        loaded.book.precomputedNovelSections = converted.precomputedSections;
+        return loaded;
       }
       if (await this.isZip()) {
         // EPUB-only fast path: ask Rust to pre-read OPF/nav/ncx + sizes.

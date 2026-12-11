@@ -1,10 +1,12 @@
 import { defineTool, ToolArgsError, type ParameterSchemaSpec } from '@deepseek-ai/dsh-tools';
-import { compareBookPoints, type BookBridge } from './book-bridge.js';
+import type { BookBridge } from './book-bridge.js';
 import { snapshotLabel, type NovelSession } from './reading-history.js';
 import { assembleNovelPrompt } from './persona.js';
 import { companionPreset, isChapterId, novelToolNames, type BookResult, type BookToolQuery, type NovelToolName } from './protocol.js';
 import { novelError, directoryRecovery } from './novel-errors.js';
-import { spoilerBoundaryOf } from './reading-progress.js';
+import { chapterNumberOf, originalNumber } from './chapter-numbers.js';
+import type { ChapterQuery } from './protocol.js';
+import { compareBookPoints, spoilerBoundaryOf } from './reading-progress.js';
 import { installReadingToolPolicy, type ReadingToolPolicyContext } from './reading-tool-policy.js';
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import type { ImageBlock } from '@deepseek-ai/dsh-llm';
@@ -39,14 +41,46 @@ interface AgentContext {
 
 const positive = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 const keysOnly = (args: Record<string, unknown>, keys: string[]) => Object.keys(args).every((key) => keys.includes(key));
+const nonnegative = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0;
+const strings = (value: unknown) => typeof value === 'string' ? [value] : Array.isArray(value) ? value : [];
+const chapterNumber = (value: unknown) => positive(value) ? value : typeof value === 'string'
+  ? originalNumber(value) ?? chapterNumberOf(value) : undefined;
+const stringList = { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] } as const;
+const numberOrTitle = { oneOf: [{ type: 'integer' }, { type: 'string' }] } as const;
+
+function parseChapters(args: Record<string, unknown>): ChapterQuery | undefined {
+  const { chapter_ids, start, end, volume, relative, relative_range, title_query, progress, max_chars } = args;
+  if (max_chars !== undefined && !positive(max_chars)) return;
+  const cap = max_chars === undefined ? {} : { max_chars };
+  if (chapter_ids !== undefined && keysOnly(args, ['chapter_ids', 'max_chars'])) {
+    const ids = strings(chapter_ids);
+    if (ids.length && ids.every(isChapterId)) return { kind: 'ids', chapter_ids: [...new Set(ids)], ...cap };
+  }
+  if (start !== undefined && keysOnly(args, ['start', 'end', 'volume', 'max_chars'])) {
+    const first = chapterNumber(start), last = end === undefined ? first : chapterNumber(end);
+    if (first && last && last >= first && (volume === undefined || typeof volume === 'string' && volume.trim()))
+      return { kind: 'numbers', start: first, end: last, ...(typeof volume === 'string' ? { volume: volume.trim() } : {}), ...cap };
+  }
+  if (Number.isSafeInteger(relative) && keysOnly(args, ['relative', 'max_chars']))
+    return { kind: 'relative', from: Number(relative), to: Number(relative), ...cap };
+  if (Array.isArray(relative_range) && relative_range.length === 2 && relative_range.every(Number.isSafeInteger) &&
+    relative_range[0] <= relative_range[1] && keysOnly(args, ['relative_range', 'max_chars']))
+    return { kind: 'relative', from: relative_range[0], to: relative_range[1], ...cap };
+  if (typeof title_query === 'string' && title_query.trim() && keysOnly(args, ['title_query', 'max_chars']))
+    return { kind: 'title', title_query: title_query.trim(), ...cap };
+  if (typeof progress === 'number' && progress >= 0 && progress <= 1 && keysOnly(args, ['progress', 'max_chars']))
+    return { kind: 'progress', progress, ...cap };
+  return undefined;
+}
 
 function modelResult(result: BookResult & { source?: unknown }) {
-  const { stopReason, nextCursor, chapters, candidates, source, ...rest } = result;
+  const { stopReason, nextCursor, chapters, candidates, source, sync, ...rest } = result;
   return JSON.parse(JSON.stringify({ ...rest,
-    status: result.error ? 'error' : result.status,
+    status: result.error && result.status !== 'ambiguous' && result.status !== 'not_found' ? 'error' : result.status,
+    ...(sync ? { sync: { state: sync.state, has_gaps: sync.has_gaps } } : {}),
     ...(chapters ? { chapters: chapters.map(({ range: _range, ...chapter }) => chapter) } : {}),
     ...(candidates ? { candidates: candidates.map((chapter) => ({ ...chapter,
-      read_call: { tool: 'read_chapter_ids', arguments: { chapter_ids: [chapter.chapter_id] } } })) } : {}),
+      read_call: { tool: 'read_chapters', arguments: { chapter_ids: chapter.chapter_id } } })) } : {}),
     ...(stopReason ? { stop_reason: stopReason } : {}), ...(nextCursor ? { next_cursor: nextCursor } : {}),
     ...(source ? { source } : {}),
   }));
@@ -162,19 +196,19 @@ export function apply(ctx: AgentContext) {
       if (!agent) return '';
       const session = agent.session.id;
       const active = bridge.active(session);
-      const book = bridge.book(session);
-      if (!active || !book) return '本轮阅读定位暂不可用，可以正常继续交流。根据用户的问题、提供的原文和已有上下文回答；不要把旧快照当成当前定位，不必要求新建会话。需要新的正文依据时，说明目前无法取文即可。';
-      const { title, chapter, chapter_id, endChapter, end_chapter_id, chapterSource, firstParagraph, lastParagraph, selection, start } = active.snapshot;
-      // The position alone discloses a chapter title, not the text up to the page end.
-      const heading = chapterSource ?? { section: start.section, offset: 0 };
-      const point = selection && compareBookPoints(selection.end, heading) > 0 ? selection.end : heading;
+      if (!active || !bridge.book(session)) return '本轮阅读定位暂不可用，可以正常继续交流。请根据用户的问题、提供的原文和已有上下文回答。';
+      const snapshot = active.snapshot;
+      const current = snapshot.reading ?? snapshot;
       return snapshotLabel + JSON.stringify({
-        book, owner: session, indexVersion: active.snapshot.indexVersion ?? 0,
-        point, title, chapter, chapter_id, endChapter, end_chapter_id, firstParagraph, lastParagraph,
-        reading: active.snapshot.reading ?? { start: active.snapshot.start, end: active.snapshot.end, chapter,
-          chapter_id, firstParagraph, lastParagraph }, sync: bridge.syncInfo(session),
-        spoilerProtection: active.protectedReading, spoilerBoundary: spoilerBoundaryOf(active.snapshot),
-        ...(selection ? { selection: selection.text } : {}),
+        title: snapshot.title, book_structure: snapshot.bookStructure ?? null, progress: snapshot.progress ?? null,
+        readable_chapters: (active.protectedReading ? snapshot.readableChapters : snapshot.totalChapters ?? snapshot.readableChapters) ?? null,
+        current: { chapter_id: current.chapter_id, title: current.chapter,
+          chapter_number: snapshot.reading?.chapter_number, volume: snapshot.reading?.volume_title,
+          previous_id: snapshot.previous_id, next_id: active.protectedReading ? snapshot.next_id : snapshot.unrestrictedNextId ?? snapshot.next_id,
+          paragraphs: [current.firstParagraph, current.lastParagraph] },
+        is_looking_back: snapshot.isLookingBack ?? compareBookPoints(current.end, spoilerBoundaryOf(snapshot)) < 0,
+        spoiler_protection: active.protectedReading, sync: bridge.syncInfo(session),
+        ...(snapshot.selection ? { selection: snapshot.selection.text } : {}),
       });
     },
   });
@@ -201,11 +235,7 @@ export function apply(ctx: AgentContext) {
       if (values && !unexpected.length) {
         if (name === 'read_chapters' && positive(values['start']) && positive(values['end']) && values['end'] < values['start'])
           reason = '结束章号 end=' + values['end'] + ' 小于起始章号 start=' + values['start'] + '。';
-        else if (name === 'read_chapters' && !positive(values['start'])) reason = 'start 必须是原书正整数章号，不能省略或传目录 ID。';
-        else if (name === 'read_chapter_ids' && Array.isArray(values['chapter_ids'])) {
-          const invalid = values['chapter_ids'].findIndex((id) => !isChapterId(id));
-          reason = values['chapter_ids'].length ? 'chapter_ids[' + invalid + '] 不是有效的章节 ID。' : 'chapter_ids 不能为空列表。';
-        } else if (name === 'novel_chapters' && Array.isArray(values['chapter_numbers']))
+        else if (name === 'novel_chapters' && Array.isArray(values['chapter_numbers']))
           reason = 'chapter_numbers 必须是非空的原书正整数章号列表；不能包含 0、负数或字符串。';
         else if (name === 'continue_reading') reason = 'cursor 必须是非空字符串，且必须原样复制工具返回值。';
       }
@@ -239,36 +269,53 @@ export function apply(ctx: AgentContext) {
     ctx.tools.register(definition);
     owned.add(definition);
   };
-  register('read_current', '读取当前讨论片段：有选区时围绕选区，否则读取当前可见正文，补前约3段、后约2段。无需传位置；遵守已读边界和本轮共享30000字额度。', {},
-    (args) => keysOnly(args, []) ? { kind: 'near', before: 3, after: 2 } : undefined,
-    'read_current 不接受参数，直接调用 read_current({})。需要续读时，把本次结果的 next_cursor 原样传给 continue_reading 的 cursor，并遵循 next_call.when。');
+  register('read_current', '读取当前选区或可见页，可按字数扩读前后文。默认补前约三段、后约两段。', {
+    before_chars: { type: 'integer', description: '向前扩读字数，默认 1000，最多 6000。' },
+    after_chars: { type: 'integer', description: '向后扩读字数，默认 500，最多 4000。' },
+  }, ({ before_chars, after_chars, ...rest }) => !Object.keys(rest).length &&
+    (before_chars === undefined || nonnegative(before_chars)) && (after_chars === undefined || nonnegative(after_chars))
+    ? { kind: 'near', before: 3, after: 2, ...(before_chars !== undefined ? { before_chars: Math.min(6000, before_chars) } : {}),
+      ...(after_chars !== undefined ? { after_chars: Math.min(4000, after_chars) } : {}) } : undefined,
+    '可直接调用 read_current({})，或用 before_chars、after_chars 指定非负整数。');
   register('sync_reading', '需要跟进用户新读内容时，获取本会话尚未同步的阅读正文。不接受参数，调用 sync_reading({})。起点、实际浏览区间和本轮目标由插件确定；跳读不等于读完中间章节。首次只取当前片段。讨论回翻位置时使用 read_current。', {},
     (args) => keysOnly(args, []) ? { kind: 'sync' } : undefined,
     'sync_reading 不接受位置或章号参数，直接调用 sync_reading({})。只在需要跟进新读内容时调用。');
-  register('read_chapters', '按原书章号读取单章或连续章节，不使用目录序号或文件序号。多个卷重号时传 volume；不确定时查询 novel_chapters。最多使用本轮剩余正文额度。', {
-    start: { type: 'integer', required: true, description: '原书起始章号，正整数。' },
-    end: { type: 'integer', description: '可选结束章号，包含此章，必须大于等于 start；省略时只读 start。' },
-    volume: { type: 'string', description: '可选原书卷名，例如“第二卷”；重号时必须明确卷。' },
-  }, (args) => keysOnly(args, ['start', 'end', 'volume']) && positive(args['start']) &&
-    (args['end'] === undefined || positive(args['end']) && args['end'] >= args['start']) &&
-    (args['volume'] === undefined || typeof args['volume'] === 'string' && !!args['volume'].trim())
-      ? { kind: 'numbers', start: args['start'], end: args['end'] as number ?? args['start'],
-        ...(args['volume'] ? { volume: (args['volume'] as string).trim() } : {}) } : undefined,
-    'start 必须是原书正整数章号；end 可省略且不能小于 start；volume 是卷名字符串。数字不会被解释成目录或文件序号。');
-  register('read_chapter_ids', '按明确章节ID读取，支持不连续章节。ID只复制阅读快照或目录结果；按原文顺序返回所选章节，不读取它们之间未选择的章节。', {
-    chapter_ids: { type: 'array', items: { type: 'string' }, required: true, description: '一个或多个真实 chapter_id；不要传数字章号。' },
-  }, (args) => keysOnly(args, ['chapter_ids']) && Array.isArray(args['chapter_ids']) && args['chapter_ids'].length > 0 && args['chapter_ids'].every(isChapterId)
-    ? { kind: 'ids', chapter_ids: [...new Set(args['chapter_ids'])] } : undefined,
-    'chapter_ids 必须是非空 ID 字符串列表。先用 novel_chapters 定位，再复制返回的 chapter_id。');
-  register('novel_chapters', '查询本书可读目录，按标题、原书章号列表或卷名筛选；各筛选条件可以同时使用。不传参数时查询可读目录。返回唯一ID及可识别的原书章号，不返回正文，不消耗正文额度。结果按批返回；如有 next_cursor，用 continue_reading 获取下一批，不要把首批当成完整目录。', {
+  register('read_chapters', '用一种方式查正文：章节 ID、原书章号、相对当前章、标题关键词或全书进度。重号优先当前卷。', {
+    chapter_ids: { ...stringList, description: '快照或目录中的一个或多个 chapter_id，可不连续。' },
+    start: { ...numberOrTitle, description: '起始章号，接受 12、“12”或“第十二章”。' },
+    end: { ...numberOrTitle, description: '可选结束章号，含该章。' },
+    volume: { type: 'string', description: '按章号查询时可指定卷名。' },
+    relative: { type: 'integer', description: '上一章用 -1，当前整章用 0，下一章用 1。' },
+    relative_range: { type: 'array', items: { type: 'integer' }, description: '两个相对偏移，含首尾，例如 [-2,-1]。' },
+    title_query: { type: 'string', description: '标题、原标题、别名或卷名关键词。' },
+    progress: { type: 'number', description: '0 到 1 的全书进度，取附近约 4000 字。' },
+    max_chars: { type: 'integer', description: '本次希望取得的最多正文字数。' },
+  }, parseChapters, '请选择一种定位方式。章号范围需满足 end ≥ start，相对范围需含两个有序整数，max_chars 为正整数。');
+  register('search_book', '按关键词或别名检索可读原文，依书中顺序返回片段。命满即停，total_matches 只计停止前确认的命中。检索不消耗正文额度。', {
+    query: { ...stringList, required: true, description: '关键词或同义词列表，命中任意一个即可。' },
+    scope: { type: 'string', enum: ['all', 'current_chapter', 'before_current'], description: '默认 all，可限定当前章或当前页之前。' },
+    max_matches: { type: 'integer', description: '默认 8，最多 20。' },
+    context_chars: { type: 'integer', description: '每侧上下文默认 120 字，最多 300 字。' },
+  }, ({ query, scope, max_matches, context_chars, ...rest }) => {
+    const terms = strings(query);
+    if (Object.keys(rest).length || !terms.length || !terms.every(term => typeof term === 'string' && term.trim()) ||
+      (max_matches !== undefined && !positive(max_matches)) || (context_chars !== undefined && !nonnegative(context_chars)) ||
+      (scope !== undefined && scope !== 'all' && scope !== 'current_chapter' && scope !== 'before_current')) return;
+    return { kind: 'search', query: terms.map(term => term.trim()), scope: scope ?? 'all',
+      max_matches: Math.min(20, max_matches ?? 8), context_chars: Math.min(300, context_chars ?? 120) };
+  }, 'query 需要非空关键词或列表，max_matches 为正整数，context_chars 为非负整数。');
+  register('novel_chapters', '查询可读目录或分卷概览，每批最多 80 条。可按标题、别名、卷名、章号筛选。around=current 取当前章前后各 25 章。', {
+    mode: { type: 'string', enum: ['chapters', 'volumes'] },
+    around: { type: 'string', enum: ['current'] },
     query: { type: 'string', description: '可选标题关键词。' },
     chapter_numbers: { type: 'array', items: { type: 'integer' }, description: '可选原书章号列表，例如 [12,15,18]。' },
     volume: { type: 'string', description: '可选原书卷名。' },
-  }, (args) => keysOnly(args, ['query', 'chapter_numbers', 'volume']) &&
+  }, (args) => keysOnly(args, ['query', 'chapter_numbers', 'volume', 'mode', 'around']) &&
     (args['query'] === undefined || typeof args['query'] === 'string') &&
     (args['volume'] === undefined || typeof args['volume'] === 'string') &&
     (args['chapter_numbers'] === undefined || Array.isArray(args['chapter_numbers']) && args['chapter_numbers'].length > 0 && args['chapter_numbers'].every(positive))
-      ? { kind: 'contents', ...(args['query'] ? { query: (args['query'] as string).trim() } : {}),
+      ? { kind: 'contents', ...(args['mode'] ? { mode: args['mode'] as 'chapters' | 'volumes' } : {}),
+        ...(args['around'] ? { around: 'current' } : {}), ...(args['query'] ? { query: (args['query'] as string).trim() } : {}),
         ...(args['volume'] ? { volume: (args['volume'] as string).trim() } : {}),
         ...(args['chapter_numbers'] ? { chapter_numbers: args['chapter_numbers'] as number[] } : {}) } : undefined,
     'query 和 volume 使用字符串；chapter_numbers 使用原书正整数章号列表。目录续页使用 continue_reading，不能在这里传 cursor。');

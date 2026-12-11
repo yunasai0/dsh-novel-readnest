@@ -108,7 +108,10 @@ function askReader<T>(
   if (!reader) return Promise.resolve(undefined);
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
   return new Promise<T | undefined>((resolve) => {
-    const abort = () => finish(undefined);
+    const abort = () => {
+      if (type === 'book-query') reader.postMessage({ channel: companionChannel, type: 'book-query-cancel', book, id: request.id }, location.origin);
+      finish(undefined);
+    };
     const finish = (value: T | undefined) => {
       window.removeEventListener('message', receive);
       deadline.removeEventListener('abort', abort);
@@ -169,6 +172,7 @@ function NativeSession({
   useEffect(() => {
     const lifetime = new AbortController();
     const { signal } = lifetime;
+    const runningQueries = new Map<string, AbortController>();
     const instance = crypto.randomUUID();
     let owned: SessionReference | undefined;
     let restore: (() => void) | undefined;
@@ -333,10 +337,15 @@ function NativeSession({
             const request: BookPoll | null = await post('poll');
             if (!request || signal.aborted) continue;
             if ('type' in request && request.type === 'sync-state') { onSync(request.state); continue; }
-            if (!('query' in request)) continue;
-            const value = await askReader<ReaderResult>(frame, book, 'book-query', request, signal)
-              ?? { status: 'unavailable', message: '阅读器没有返回正文。' };
-            if (!signal.aborted) await post('reply', { id: request.id, value });
+            if ('type' in request) { runningQueries.get(request.id)?.abort(); continue; }
+            // Keep polling while the frame scans, so a Host cancellation can interrupt it.
+            const controller = new AbortController();
+            runningQueries.set(request.id, controller);
+            const readSignal = AbortSignal.any([signal, controller.signal]);
+            void askReader<ReaderResult>(frame, book, 'book-query', request, readSignal, request.query.kind === 'search' ? 119_000 : 9000)
+              .then(value => !readSignal.aborted && post('reply', { id: request.id, value: value ??
+                { status: 'unavailable', message: '阅读器没有返回正文。' } }))
+              .catch(() => {}).finally(() => runningQueries.delete(request.id));
           }
         } catch {
           // Reconnect the optional reader bridge without replacing the chat UI.

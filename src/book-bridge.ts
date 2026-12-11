@@ -3,13 +3,13 @@ import type { BoundSkill, installedSkills } from './installed-skills.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { companionRequestBodyLimit, roundBookBudget, type BookPoint, type BookPoll, type BookQuery,
   type BookRequest, type BookResult, type BookToolQuery, type ReadTask, type ReaderResult,
-  type ReadingProvenance, type ReadingSnapshot, type SyncState } from './protocol.js';
+  type ReadingOrigin, type ReadingProvenance, type ReadingSnapshot, type SyncState } from './protocol.js';
 import { customPersonaPrompt } from './persona.js';
 import { readLimitedBody } from './request-body.js';
 import { compareBookPoints, isBookPoint, spoilerBoundaryOf } from './reading-progress.js';
 import { clipBookRanges, countTextCharacters, mergeBookRanges, subtractBookRanges, validBookRange } from './reading-ranges.js';
 import { budgetNotice, directoryRecovery, novelError, syncRecovery } from './novel-errors.js';
-import { readingSyncState, recoverReadTask } from './sync-history.js';
+import { readingSyncState, recordReadingOrigin, recoverReadTask } from './sync-history.js';
 import type { NovelSession } from './reading-history.js';
 export { compareBookPoints, isBookPoint } from './reading-progress.js';
 
@@ -21,12 +21,14 @@ interface Active extends Prepared {
   turn: number; used: number; state: SyncState; queue: Promise<void>;
   calls: Map<string, { key: string; result: Promise<ToolResult> }>;
 }
-interface Pending { request: BookRequest; delivered: boolean; finish(result: ReaderResult): void }
+interface Pending { request: BookRequest; delivered: boolean; finish(result: ReaderResult, cancelRead?: boolean): void }
 interface Reader {
   skill?: BoundSkill; skillRequest?: object; skillMessage?: string; skillTurn?: number;
   book: string; token: string; instance: string; indexVersion: number;
   protectedReading: boolean; lastSeen: number; prepared?: Prepared; active?: Active; retry?: Prepared;
   pending: Map<string, Pending>; cursors: Map<string, ReadTask>;
+  origin?: ReadingOrigin;
+  canceled: Set<string>;
   poll?: (request: BookPoll | null) => void;
 }
 export type ToolResult = BookResult & { source?: ReadingProvenance };
@@ -61,13 +63,14 @@ function snapshotOf(value: unknown): ReadingSnapshot | undefined {
   return item;
 }
 const compactSnapshot = (snapshot: ReadingSnapshot): ReadingSnapshot => {
-  const { visitedRanges: _visited, ...rest } = snapshot;
+  const { visitedRanges: _visited, sectionStarts: _offsets, ...rest } = snapshot;
   return rest;
 };
 
 export function createBookBridge(
   sessionOf: (id: string) => NovelSession | undefined = () => undefined,
   skills?: ReturnType<typeof installedSkills>,
+  persistOrigin = recordReadingOrigin,
 ) {
   const readers = new Map<string, Reader>();
   const skillListeners = new Set<(session: string) => void>();
@@ -77,17 +80,22 @@ export function createBookBridge(
   }
   let disposed = false;
   function stateOf(session: string, reader: Reader) {
-    return readingSyncState(sessionOf(session), reader.book, reader.indexVersion);
+    const state = readingSyncState(sessionOf(session), reader.book, reader.indexVersion);
+    if (reader.origin?.indexVersion === reader.indexVersion) state.baseline ??= reader.origin.baseline;
+    return state;
   }
   function clearReader(reader: Reader, session: string) {
     reader.skillRequest = undefined;
     updateSkill(session, reader);
     reader.poll?.(null);
-    for (const pending of reader.pending.values()) pending.finish(unavailable());
+    for (const pending of reader.pending.values()) pending.finish(unavailable(), true);
     reader.active = undefined; reader.prepared = undefined; reader.retry = undefined;
     reader.cursors.clear();
   }
   function dispatch(reader: Reader) {
+    if (!reader.poll) return;
+    const canceled = reader.canceled.values().next().value;
+    if (canceled) { reader.canceled.delete(canceled); reader.poll({ type: 'cancel-query', id: canceled }); return; }
     const pending = [...reader.pending.values()].find((entry) => !entry.delivered);
     if (!pending || !reader.poll) return;
     pending.delivered = true; reader.poll(pending.request);
@@ -100,10 +108,13 @@ export function createBookBridge(
     if (signal.aborted) return Promise.resolve<ReaderResult>(canceled());
     const id = randomUUID();
     return new Promise<ReaderResult>((resolve) => {
-      const abort = () => finish(canceled());
-      const timeout = setTimeout(() => finish(novelError('READER_TIMEOUT', '阅读器在 12 秒内没有返回正文。',
-        '可以用相同参数重试一次；仍超时请重新打开本书。', { retryable: true })), 12_000);
-      const finish = (value: ReaderResult) => {
+      const abort = () => finish(canceled(), true);
+      const timeout = setTimeout(() => finish(novelError('READER_TIMEOUT', '阅读器未在时限内返回结果。',
+        '可以用相同参数重试一次；仍超时请重新打开本书。', { retryable: true }), true), request.query.kind === 'search' ? 120_000 : 12_000);
+      const finish = (value: ReaderResult, cancelRead = false) => {
+        if (cancelRead && reader.pending.get(id)?.delivered) {
+          reader.canceled.add(id); dispatch(reader);
+        }
         clearTimeout(timeout); signal.removeEventListener('abort', abort); reader.pending.delete(id); resolve(value);
       };
       signal.addEventListener('abort', abort, { once: true });
@@ -117,8 +128,8 @@ export function createBookBridge(
     const visited = mergeBookRanges([...(active.snapshot.visitedRanges ?? []),
       ...(active.snapshot.reading?.ranges ?? active.snapshot.visibleRanges ?? [{ start: reading.start, end: reading.end }])]);
     const requested = clipBookRanges(visited, baseline, reading.end);
-    return { baseline, target: reading.end, has_gaps: requested.length > 1,
-      ranges: subtractBookRanges(requested, active.state.covered) };
+    return { baseline, target: reading.end, has_gaps: requested.length > 1 || !!active.state.skipped?.length,
+      ranges: subtractBookRanges(requested, [...active.state.covered, ...(active.state.skipped ?? [])]) };
   }
   function saveTask(reader: Reader, task: ReadTask) {
     reader.cursors.set(task.id, task);
@@ -148,7 +159,7 @@ export function createBookBridge(
         '请重新发起读取，不要猜测章节偏移。', { next_call: task.sync ? syncRecovery : directoryRecovery });
       if (task.sync && task.resume && task.query.kind === 'segments') {
         const prefix = clipBookRanges(task.query.ranges, task.sync.baseline, task.resume);
-        if (subtractBookRanges(prefix, active.state.covered).length) return novelError('CURSOR_UNCOMMITTED',
+        if (subtractBookRanges(prefix, [...active.state.covered, ...(active.state.skipped ?? [])]).length) return novelError('CURSOR_UNCOMMITTED',
           '上一批同步没有成功完成，直接续读会跳过尚未确认的正文。',
           '请调用 sync_reading，从已确认位置重新补齐。', { next_call: syncRecovery });
       }
@@ -166,7 +177,7 @@ export function createBookBridge(
     } else query = input as BookQuery;
     if (task?.sync && query.kind === 'segments') {
       const left = clipBookRanges(query.ranges, task.resume ?? task.sync.baseline, task.sync.target);
-      const missing = subtractBookRanges(left, active.state.covered);
+      const missing = subtractBookRanges(left, [...active.state.covered, ...(active.state.skipped ?? [])]);
       if (!missing.length) return { status: 'ok', chapters: [], stopReason: 'completed',
         message: '这个同步任务的正文已确认同步，无需重复读取。',
         sync: { state: 'up_to_date', has_gaps: task.sync.has_gaps, target: task.sync.target }, source: metadata };
@@ -184,6 +195,7 @@ export function createBookBridge(
       id: (sync ? 'sync_' : query.kind === 'contents' ? 'toc_' : 'read_') + randomUUID(),
       owner: session, book: reader.book, indexVersion: active.snapshot.indexVersion ?? 0,
       query: resolvedQuery, snapshot: compactSnapshot(frozen),
+      issuedTurn: active.turn,
       ...(resume ? { resume } : {}), ...(protectedReading ? { boundary: cutoff } : {}), ...(sync ? { sync } : {}),
       ...(task?.current ? { current: task.current } : query.kind === 'near' ? { current: {
         baseline: active.state.baseline ?? (frozen.reading ?? frozen).start,
@@ -191,55 +203,63 @@ export function createBookBridge(
         ranges: frozen.reading?.ranges ?? [{ start: frozen.start, end: frozen.end }],
       } } : {}),
     });
-    if (query.kind !== 'contents' && !remaining) {
+    const metadataOnly = query.kind === 'contents' || query.kind === 'search';
+    if (!metadataOnly && (!remaining || task?.issuedTurn === active.turn)) {
       const cursor = task ?? cursorFor();
       saveTask(reader, cursor); metadata.cursor = cursor;
       return { status: 'blocked', chapters: [], stopReason: 'round_budget', end_notice: budgetNotice, message: budgetNotice,
         budget: budget(0), nextCursor: cursor.id, next_call: { tool: 'continue_reading', arguments: { cursor: cursor.id }, when: 'next_turn' },
         source: metadata };
     }
-    const result = await read(reader, { query, snapshot: frozen, protectedReading, cutoff,
-      limit: query.kind === 'contents' ? 0 : remaining, ...(task?.resume ? { resume: task.resume } : {}) }, signal);
+    const limit = metadataOnly ? 0 : Math.min(remaining, ('max_chars' in query && query.max_chars) || remaining);
+    const result = await read(reader, { query, snapshot: compactSnapshot(frozen), protectedReading, cutoff,
+      limit, ...(task?.resume ? { resume: task.resume } : {}) }, signal);
     if (reader.active !== active || signal.aborted) return canceled();
-    const returned = result.chapters?.reduce((sum, chapter) => sum + countTextCharacters(chapter.text ?? ''), 0) ?? 0;
-    if (returned > remaining || (result.last && protectedReading && compareBookPoints(result.last, cutoff) > 0)) {
+    const returned = (result.chapters?.reduce((sum, chapter) => sum + countTextCharacters(chapter.text ?? ''), 0) ?? 0) +
+      (result.candidates?.reduce((sum, chapter) => sum + countTextCharacters(chapter.preview ?? ''), 0) ?? 0);
+    if (returned > limit || (result.last && protectedReading && compareBookPoints(result.last, cutoff) > 0)) {
       return novelError('READ_VALIDATION_FAILED', '阅读器返回的正文超出了本轮额度或防剧透范围，结果已丢弃。',
         '请刷新阅读器后重新发送消息；本次没有推进同步进度。');
     }
     active.used += returned;
-    const { next, last, deliveredRanges, resolvedRanges, limits: _limits, ...output } = result;
+    const { next, last, deliveredRanges, skippedRanges, resolvedRanges, limits: _limits, ...output } = result;
     if (last) metadata.point = last;
     if (next && (!protectedReading || compareBookPoints(next, cutoff) <= 0)) {
-      const cursor = cursorFor(next, query.kind === 'near' && resolvedRanges ? { kind: 'segments', ranges: resolvedRanges } : query);
+      const left = 'max_chars' in query && query.max_chars ? { max_chars: query.max_chars - returned } : {};
+      const continuation: BookQuery = (query.kind === 'near' || query.kind === 'progress') && resolvedRanges
+        ? { kind: 'segments', ranges: resolvedRanges, ...left } : { ...query, ...left };
+      const cursor = cursorFor(next, continuation);
       saveTask(reader, cursor); metadata.cursor = cursor;
       output.nextCursor = cursor.id;
       output.next_call = { tool: 'continue_reading', arguments: { cursor: cursor.id },
         when: query.kind === 'contents' ? 'now' : 'next_turn' };
     }
-    if (deliveredRanges?.length && !result.error) {
+    if ((deliveredRanges?.length || skippedRanges?.length) && !result.error) {
       const reading = frozen.reading ?? frozen;
       const baseline = sync?.baseline ?? task?.current?.baseline ?? active.state.baseline ?? reading.start;
       const target = sync?.target ?? task?.current?.target ?? reading.end;
       // Reading the current passage can establish the first synchronization, but arbitrary
       // chapter queries never jump the reading checkpoint past an unsynchronized gap.
-      const eligible = sync ? deliveredRanges : query.kind === 'near' || task?.current
-        ? deliveredRanges.flatMap((range) => clipBookRanges(task?.current?.ranges ?? frozen.reading?.ranges ?? [{ start: reading.start, end: reading.end }], range.start, range.end)) : [];
+      const eligible = sync ? deliveredRanges ?? [] : query.kind === 'near' || task?.current
+        ? (deliveredRanges ?? []).flatMap((range) => clipBookRanges(task?.current?.ranges ?? frozen.reading?.ranges ?? [{ start: reading.start, end: reading.end }], range.start, range.end)) : [];
       const delivered = clipBookRanges(eligible, baseline, target);
-      if (delivered.length) {
-        const end = delivered.at(-1)!.end;
-        const excerpt = result.chapters?.findLast((chapter) => chapter.range && compareBookPoints(chapter.range.start, end) < 0);
-        const sameReadingEnd = compareBookPoints(end, reading.end) === 0;
-        const label = excerpt ? { start: delivered[0]!.start, end, chapter_id: excerpt.chapter_id, chapter: excerpt.title,
+      const skipped = sync ? clipBookRanges(skippedRanges ?? [], baseline, target) : [];
+      if (delivered.length || skipped.length) {
+        const end = delivered.at(-1)?.end;
+        const excerpt = end && result.chapters?.findLast((chapter) => chapter.range && compareBookPoints(chapter.range.start, end) < 0);
+        const sameReadingEnd = end && compareBookPoints(end, reading.end) === 0;
+        const label = excerpt && end ? { start: delivered[0]!.start, end, chapter_id: excerpt.chapter_id, chapter: excerpt.title,
           chapter_number: excerpt.chapter_number, volume_title: excerpt.volume_title,
           firstParagraph: excerpt.location?.start.paragraph ?? 1,
           lastParagraph: sameReadingEnd ? reading.lastParagraph : excerpt.location?.end.paragraph ?? 1 } : undefined;
-        metadata.sync = { baseline, target, delivered, ...(label ? { last: label } : {}) };
+        metadata.sync = { baseline, target, delivered, ...(skipped.length ? { skipped } : {}), ...(label ? { last: label } : {}) };
         active.state.baseline ??= baseline;
         active.state.covered = mergeBookRanges([...active.state.covered, ...delivered]);
+        if (skipped.length) active.state.skipped = mergeBookRanges([...(active.state.skipped ?? []), ...skipped]);
       }
     }
     if (sync) output.sync = { state: result.error ? 'pending' : next || result.stopReason !== 'completed' ? 'partial' : 'up_to_date',
-      has_gaps: sync.has_gaps, target: sync.target };
+      has_gaps: sync.has_gaps || !!skippedRanges?.length, target: sync.target };
     return { ...output, budget: budget(returned), source: metadata };
   }
 
@@ -268,9 +288,14 @@ export function createBookBridge(
       const reader = live(session), active = reader?.active;
       if (!active) return undefined;
       const plan = syncPlan(active);
+      const starts = active.snapshot.sectionStarts;
+      const unsynced = plan.ranges.reduce((sum, { start, end }) => {
+        if (start.section === end.section) return sum + end.offset - start.offset;
+        if (starts?.[end.section] === undefined || starts[start.section] === undefined) return sum + Math.max(1, end.offset);
+        return sum + Math.max(0, starts[end.section]! + end.offset - starts[start.section]! - start.offset);
+      }, 0);
       return { state: !active.state.baseline ? 'not_started' : plan.ranges.length ? 'pending' : 'up_to_date',
-        baseline: plan.baseline, target: plan.target, pending_ranges: plan.ranges.length,
-        has_gaps: plan.has_gaps, last_synced: active.state.last };
+        unsynced_chars_approx: unsynced, has_gaps: plan.has_gaps };
     },
     persona(session: string) {
       const reader = live(session);
@@ -288,13 +313,21 @@ export function createBookBridge(
       if (!pending || pending.personaRemaining || (reader.protectedReading && !pending.protectedReading)) return undefined;
       if (pending === prepared) reader.prepared = undefined;
       reader.retry = pending; reader.indexVersion = pending.snapshot.indexVersion ?? 0;
-      reader.active = { ...pending, turn, used: 0, state: stateOf(session, reader), queue: Promise.resolve(), calls: new Map() };
+      const state = stateOf(session, reader);
+      if (!state.baseline) {
+        const origin = { owner: session, book: reader.book, indexVersion: reader.indexVersion, baseline: (pending.snapshot.reading ?? pending.snapshot).start };
+        const history = sessionOf(session);
+        if (history) persistOrigin(history, origin);
+        reader.origin = origin;
+      }
+      reader.active = { ...pending, turn, used: 0, state, queue: Promise.resolve(), calls: new Map() };
       return reader.active;
     },
     finish(session: string, turn?: number) {
       const reader = readers.get(session);
       if (reader?.active && (turn === undefined || turn === reader.active.turn)) {
         reader.active = undefined;
+        for (const pending of reader.pending.values()) pending.finish(canceled(), true);
         reader.poll?.({ type: 'sync-state', state: stateOf(session, reader) });
       }
     },
@@ -345,7 +378,7 @@ export function createBookBridge(
       if (op === 'hello' && (!reader || (reader.book === book && reader.token === token && reader.instance !== instance))) {
         if (reader) clearReader(reader, session);
         reader = { book, token, instance, indexVersion: integer(body.indexVersion) ? body.indexVersion : 0, protectedReading: body.protectedReading !== false, lastSeen: Date.now(),
-          pending: new Map(), cursors: new Map() };
+          pending: new Map(), cursors: new Map(), canceled: new Set() };
         readers.set(session, reader);
       }
       if (!reader || reader.book !== book || reader.token !== token || reader.instance !== instance) {
@@ -384,7 +417,7 @@ export function createBookBridge(
       if (op === 'hello' || op === 'protection') {
         const protection = body.protectedReading !== false;
         if (protection && !reader.protectedReading) {
-          for (const pending of reader.pending.values()) pending.finish(unavailable());
+          for (const pending of reader.pending.values()) pending.finish(unavailable(), true);
           reader.active = undefined;
           reader.prepared = undefined;
           reader.retry = undefined;

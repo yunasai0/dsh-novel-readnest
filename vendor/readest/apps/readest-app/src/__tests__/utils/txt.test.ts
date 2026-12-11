@@ -272,10 +272,9 @@ describe('createChapterRegexps — English (en) regex matching', () => {
       expect(regex.test(`\nChapter ${numeral}\n`)).toBe(true);
     });
 
-    it('should not match single "I" as Roman numeral (not in allowed set)', () => {
+    it('accepts the first Roman numeral as well as subsequent chapters', () => {
       const regex = getFirstRegex('en');
-      // 'I' alone is not V/X/L/C/D/M and not {2,} chars
-      expect(regex.test('\nChapter I\n')).toBe(false);
+      expect(regex.test('\nChapter I\n')).toBe(true);
     });
   });
 

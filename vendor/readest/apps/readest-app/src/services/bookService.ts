@@ -577,7 +577,7 @@ export async function importBook(
   };
   reportProgress('reading');
   let fileobj: File | undefined;
-  let convertedText: Map<string, string> | undefined;
+  let precomputedSections: BookDoc['precomputedNovelSections'];
   // TXT conversion replaces `fileobj` with a plain in-memory EPUB File. Track
   // the opened RemoteFile/NativeFile so we can close it right after convert
   // (and still in outer `finally` for non-TXT ClosableFile paths).
@@ -632,9 +632,11 @@ export async function importBook(
                 onProgress: ({ completed, total }) => reportProgress('converting', completed, total),
               });
               fileobj = converted.file;
-              if (converted.prefetchedText) convertedText = new Map(Object.entries(converted.prefetchedText));
+              precomputedSections = converted.precomputedSections;
             } else {
-              ({ file: fileobj } = await new TxtToEpubConverter().convert({ file: fileobj }));
+              ({ file: fileobj, precomputedSections } = await new TxtToEpubConverter().convert({
+                file: fileobj, prefetchText: !!progressId,
+              }));
             }
           } finally {
             // Convert consumes the source; release RemoteFile/NativeFile
@@ -742,7 +744,11 @@ export async function importBook(
           loadedBook = nativeBookDoc;
           format = nativeFormat;
         } else {
-          ({ book: loadedBook, format } = await new DocumentLoader(fileobj, { transientText: convertedText }).open());
+          ({ book: loadedBook, format } = await new DocumentLoader(fileobj).open());
+          if (precomputedSections) {
+            loadedBook.precomputedNovelSections = precomputedSections;
+            precomputedSections = undefined;
+          }
         }
       }
       if (!loadedBook) {
@@ -1182,7 +1188,6 @@ export async function importBook(
     throw error;
   } finally {
     if (progressId) setNovelPreparation(progressId, null);
-    convertedText?.clear();
     // Release the parsed document (a PDF leaks its pdf.js worker otherwise,
     // ~60 MB per imported file — #5387) and the opened file handle.
     try {

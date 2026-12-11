@@ -58,7 +58,7 @@
 ### DSH Web
 
 ```sh
-dsh plugin --profile web add "github:yunasai0/dsh-novel-readnest#v0.2.0-beta.18"
+dsh plugin --profile web add "github:yunasai0/dsh-novel-readnest#v0.2.0-beta.19"
 ```
 
 完成安装后，按 DSH 提示重启 Web 服务，刷新页面，从侧边栏「小说阅读」进入。
@@ -74,16 +74,16 @@ https://github.com/yunasai0/dsh-novel-readnest
 也可以在添加插件时填写 Release 附件的下载地址。Web 与桌面版使用同一份通用包。
 
 ```text
-https://github.com/yunasai0/dsh-novel-readnest/releases/download/v0.2.0-beta.18/dsh-novel-readnest-0.2.0-beta.18.tgz
+https://github.com/yunasai0/dsh-novel-readnest/releases/download/v0.2.0-beta.19/dsh-novel-readnest-0.2.0-beta.19.tgz
 ```
 
 下载与校验文件见 [Releases](https://github.com/yunasai0/dsh-novel-readnest/releases)。
 
 ### 升级到最新版本
 
-当前版本为 `v0.2.0-beta.18`。已安装用户可在插件管理中使用本版 Release 安装包更新。DSH Web 可执行上面的安装命令。更新后重启 DSH，再刷新阅读页面。
+当前版本为 `v0.2.0-beta.19`。已安装用户可在插件管理中使用本版 Release 安装包更新。DSH Web 可执行上面的安装命令。更新后重启 DSH，再刷新阅读页面。
 
-更新后可在插件管理中确认版本为 `0.2.0-beta.18`。需要回滚到上一版时，可使用 [beta.17 安装包与校验文件](https://github.com/yunasai0/dsh-novel-readnest/releases/tag/v0.2.0-beta.17)。
+更新后可在插件管理中确认版本为 `0.2.0-beta.19`。需要回滚到上一版时，可使用 [beta.18 安装包与校验文件](https://github.com/yunasai0/dsh-novel-readnest/releases/tag/v0.2.0-beta.18)。
 
 ### 手机和平板
 
@@ -114,22 +114,22 @@ https://github.com/yunasai0/dsh-novel-readnest/releases/download/v0.2.0-beta.18/
 
 支持识别带常见装饰前缀的章节标题，统一处理 CR、CRLF、LF 换行，并将密集的打印目录单独标记。能够判断的标题正文粘连会分开整理，正文中的说明句不会仅因含有「第几篇」就变成章节。索引算法升级时会重建缓存；旧会话中失效的章节 ID 需要通过目录重新获取。
 
-Agent 工具分别处理当前片段、增量同步、原书章号、章节 ID、目录和续读。`read_chapters` 的数字只表示原书章号，重号时通过卷名消歧；`read_chapter_ids` 的 ID 只从快照或目录复制，不能用文件序号或旧 `section-*` ID 代替。旧 `read_novel` 已拆分，旧会话记录仍可查看。
+伴读可以在已读范围内查人物、台词和伏笔，也可以按原书章号、章节 ID、相对位置、标题或全书进度直接读文。多卷重号时优先当前卷，仍有歧义时返回带原文预览的候选。旧会话记录仍可查看。
 
 书内会话绑定「小说陪读」专用预设，仅向模型提供下面六个工具。它不继承 DSH 或其他插件的工具，不提供终端、文件系统、网页、工具发现或 `run_code` 入口；实际调用也受同一工具范围限制。切换书内人设不会扩大工具权限。此限制只作用于小说预设，不改变 DSH 普通会话的工具。升级并重启后，恢复的小说会话也使用该范围，既有聊天记录保留。
 
 ```text
-read_current({})                     → 当前选区或可见正文，补前约 3 段、后约 2 段
+read_current({"before_chars":3500})   → 当前选区或可见页，向前扩读最多 3500 字
 sync_reading({})                     → 同步本会话尚未同步的实际阅读区间
 read_chapters({"start":12,"end":14,"volume":"第二卷"}) → 按原书章号读取
-novel_chapters({"chapter_numbers":[12,15],"volume":"第二卷"}) → 查可读目录
-read_chapter_ids({"chapter_ids":["目录返回的ID"]}) → 读取明确选中的章节
+search_book({"query":["玉簪","白玉簪"],"scope":"before_current"}) → 在当前页之前找线索
+novel_chapters({"around":"current"}) → 查看当前章前后各 25 章，也可用 mode="volumes" 查分卷
 continue_reading({"cursor":"返回的next_cursor"}) → 继续原任务
 ```
 
 正文由 Agent 按需获取。普通划词仅为“读取当前片段”提供定位，输入区明确附上的引用才会自动随消息发送。首次增量同步只取当前片段，之后补齐实际浏览过的区间，跳读不会自动加载中间章节。同步进度仅在正文成功交付且本轮正常完成后确认，取消或失败后可以重试。
 
-当前片段优先保持段落完整，通常约 2,000 字，不另设固定字数上限。所有正文查询累计使用同一轮的 30,000 字符额度；达到额度后按 `next_call.when` 在下一轮续读。游标固定原任务的起点、终点与权限，后续翻页不会扩大原任务；碰到防剧透边界时停止，不提供越界续读。结果包含停止原因、定位和恢复提示。
+当前片段默认向前扩读最多 1000 字、向后 500 字，可以分别调至 6000 和 4000 字。正文共享每轮 30,000 字符额度，按 `next_call.when` 在下一轮续读。目录和关键词检索不占正文额度。游标固定原任务的起点、终点和防剧透边界。
 
 朗读、外部词典和翻译依赖对应服务的可用性。AI 对话使用 DSH 中配置的模型与服务商。
 

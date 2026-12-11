@@ -2,6 +2,7 @@
 import { describe, expect, it } from 'vitest';
 import { TxtToEpubConverter } from '@/utils/txt';
 import { cleanNovelTitle, createNewlineNormalizer } from '@/utils/novelHeadings';
+import { chapterNumberOf, originalNumber, parseHeadingStructure, volumeMatches, volumeNumberOf } from '@dsh-reader/chapter-numbers';
 
 type Chapter = { title: string; content: string; detected?: boolean; printedContents?: boolean; headingRepair?: string };
 type Converter = {
@@ -23,6 +24,44 @@ async function convert(text: string, large = false) {
 }
 
 describe('real-novel format damage regressions', () => {
+  it('shares volume, chapter and split-part parsing across the reader and TXT importer', async () => {
+    const title = '☆、【VIP卷】《山海》最新章节 正文 第一卷 风起 第廿三幕 暗潮（下）';
+    expect(parseHeadingStructure(title)).toMatchObject({ cleanTitle: '第一卷 风起 第廿三幕 暗潮（下）',
+      volumeTitle: '第一卷 风起', volumeNumber: 1, chapterNumber: 23, partIndex: 3 });
+    const chapters = await convert(title + '\n' + paragraph + '\nCh. IV 风暴\n' + paragraph);
+    expect(chapters).toHaveLength(2);
+    expect(chapters[0]?.content).toContain(title);
+    expect(chapterNumberOf(chapters[1]!.title)).toBe(4);
+    expect(volumeNumberOf('【VIP】Vol. IV Return')).toBe(4);
+    expect(volumeMatches('第一卷 风起', '卷一')).toBe(true);
+    expect(volumeMatches('第一卷 风起', '风起')).toBe(true);
+    expect(volumeMatches('第一卷 风起', '第一卷 雪夜')).toBe(false);
+    expect(originalNumber('卌二')).toBe(42);
+    expect(chapterNumberOf('Ｃｈａｐｔｅｒ Ⅻ')).toBe(12);
+    const wide = 'Ｃｈａｐｔｅｒ Ⅻ';
+    const imported = await convert('V\u200bIP 第一章 雪\n' + paragraph + '\n' + wide + '\n' + paragraph);
+    expect(imported.map(c => c.title)).toEqual(['V\u200bIP 第一章 雪', wide]);
+    expect(cleanNovelTitle('【VIP】◆【第12章】突袭')).toBe('第12章突袭');
+  });
+
+  it.each(['章', '回', '节', '節', '篇', '话', '話', '讲', '講', '幕', '集', '折'])('parses the %s unit', unit => {
+    expect(chapterNumberOf('★、正文 第\u200b卅二' + unit)).toBe(32);
+  });
+  it.each(['Chapter XII', 'Ch.12', 'Ch 12', 'Episode XII', 'Ep.12', 'Part XII', 'Section 12', '番外十二'])(
+    'parses numbered heading %s', title => expect(chapterNumberOf(title)).toBe(12));
+  it.each([['(上)', 1], ['（中）', 2], ['(下)', 3], ['(1/2)', 1], ['（2/2）', 2], ['（一）', 1], ['（二）', 2], ['(续)', 2]])(
+    'preserves the shared chapter number for %s', (suffix, part) =>
+      expect(parseHeadingStructure('第120章 雨' + suffix)).toMatchObject({ chapterNumber: 120, partIndex: part }));
+
+  it.each([false, true])('repairs only the oversized gap on the streaming=%s import path', async (large) => {
+    const lines = Array.from({ length: 116 }, (_, i) => '正文' + i + '甲'.repeat(950));
+    const titles = ['第一章 开篇', '第二章 漏标', '第三章 重逢', '第四章 归来'];
+    const chapters = await convert([titles[0], paragraph, titles[1], ...lines, titles[2], paragraph, titles[3], paragraph].join('\n'), large);
+    expect(chapters.filter(c => c.detected).map(c => c.title)).toEqual(titles);
+    expect(chapters.some(c => !c.detected)).toBe(true);
+    const body = chapters.map(c => c.content).join('');
+    for (const line of lines) expect(body.split(line)).toHaveLength(2);
+  });
   it('recognizes decorated chapter headings while retaining their original text', async () => {
     const chapters = await convert('☆、第1章 惊蛰\n' + paragraph + '\n☆、第2章 稗草\n' + paragraph);
     expect(chapters.map((chapter) => cleanNovelTitle(chapter.title))).toEqual(['第1章 惊蛰', '第2章 稗草']);
@@ -43,6 +82,10 @@ describe('real-novel format damage regressions', () => {
     expect(chapters[0]?.title).toBe('第1章 玉簪');
     expect(chapters[0]?.headingRepair).toBe('mixed');
     expect(chapters[0]?.content).toContain('<p>' + firstLine);
+    const together = '◆、正文 第一卷 山海 第\u200b一章 玉簪';
+    const decorated = await convert(together + ' ' + firstLine + '\n' + paragraph + '\n第2章 晚霞\n' + paragraph);
+    expect(decorated[0]?.title).toBe(together);
+    expect(decorated[0]?.content).toContain('<p>' + firstLine + '</p>');
   });
 
   it('collects a printed TOC into a marked non-chapter section', async () => {

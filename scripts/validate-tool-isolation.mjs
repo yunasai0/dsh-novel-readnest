@@ -26,7 +26,7 @@ const { Context } = await load('@deepseek-ai/cordis');
 const Prompt = await load('@deepseek-ai/dsh-system-prompt');
 const Tools = await load('@deepseek-ai/dsh-tools');
 const { createScope, bindScopeParent, scopeTarget } = await load('@deepseek-ai/dsh-scope');
-const expected = ['read_current', 'sync_reading', 'read_chapters', 'read_chapter_ids', 'novel_chapters', 'continue_reading'].sort();
+const expected = ['read_current', 'sync_reading', 'read_chapters', 'search_book', 'novel_chapters', 'continue_reading'].sort();
 const ctx = new Context();
 let foreignCalls = 0, bookCalls = 0;
 const scopes = [];
@@ -99,7 +99,7 @@ try {
       calls: [{ type: 'tool-call', id: 'call-' + ++call, name, arguments: JSON.stringify(args) }] })
     : ctx.tools.execute({ agent: subject, signal: AbortSignal.timeout(2000),
       callId: 'call-' + ++call, name, arguments: args });
-  for (const name of ['foreign_search', 'foreign_terminal', 'late_plugin_tool', 'run_code', 'subagent', 'subagent_fork']) {
+  for (const name of ['read_chapter_ids', 'foreign_search', 'foreign_terminal', 'late_plugin_tool', 'run_code', 'subagent', 'subagent_fork']) {
     assert.equal(ctx.tools.get(name, agent), undefined);
     const batch = await invoke(agent, name);
     assert.equal((modern ? batch.results[0].result : batch).isError, true, name);

@@ -1,3 +1,5 @@
+import type { ConversionResult } from './txt';
+
 export interface TxtConverterWorkerRequest {
   type: 'convert';
   payload: {
@@ -10,13 +12,9 @@ export interface TxtConverterWorkerRequest {
 
 export interface TxtConverterWorkerSuccess {
   type: 'success';
-  payload: {
+  payload: Omit<ConversionResult, 'file'> & {
     epubBuffer: ArrayBuffer;
     name: string;
-    bookTitle: string;
-    chapterCount: number;
-    language: string;
-    prefetchedText?: Record<string, string>;
   };
 }
 

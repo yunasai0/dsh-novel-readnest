@@ -13,6 +13,8 @@ pnpm run build
 
 构建脚本会安装 `vendor/readest/` 的锁定依赖，检查类型，并生成 `lib/` 和 `reader/`。阅读器适配代码遵循该目录中的 `AGENTS.md`。
 
+从仓库根目录开发。插件代码在 `src/`，阅读器适配在 `vendor/readest/`。本地交互原型放在 `docs/prototypes/`，设计评审放在 `docs/reviews/`。验证脚本的输出和安装包放在 `dist/`，临时 DSH 配置与历史归档放在 `.local/`。
+
 尽量复用已有 Readest 页面与 DSH 原生组件。一个改动围绕一个具体目标，保留与目标无关的现有行为。
 
 ## 验证
@@ -23,7 +25,7 @@ pnpm run build
 
 升级时需要兼容既有站点数据与会话。阅读路由、存储键和 Agent 预设 ID 具有兼容性意义，修改这些标识时应提供迁移方案。
 
-小说统一索引保存到书籍目录的 `novel-index.json`。阅读器目录和 Agent 查询必须复用该索引，不能各自推算章号；`read_chapters` 只匹配索引中的原书章号，`read_chapter_ids` 只接受返回的 `chapter_id`。修改索引语义时升级 `NOVEL_INDEX_VERSION` 并检查旧书重建、ID 稳定性、正文连续覆盖、目录跳转及防剧透。原文顺序、已有 CFI 和阅读坐标不能因重建索引而改变。
+小说统一索引保存到书籍目录的 `novel-index.json`。阅读器目录和 Agent 查询必须复用该索引。`read_chapters` 的 `start`、`end` 匹配原书章号，`chapter_ids` 接受索引返回的 ID。修改索引语义时升级 `NOVEL_INDEX_VERSION` 并检查旧书重建、ID 稳定性、正文连续覆盖、目录跳转及防剧透。原文顺序、已有 CFI 和阅读坐标不能因重建索引而改变。
 
 工具链回归在 `vendor/readest/apps/readest-app/` 运行 `pnpm test --run src/__tests__/services/dshBookText.test.ts src/__tests__/services/dshSyncFlow.test.ts src/__tests__/services/dshSyncHistory.test.ts src/__tests__/services/dshNovelTools.test.ts src/__tests__/services/dshCompanion.test.ts src/__tests__/services/dshReadingBoundary.test.ts src/__tests__/services/dshConversation.test.tsx`。完整构建后，在根目录运行 `node scripts/validate-reading-tools.mjs`，使用真实阅读页面检查当前片段、增量同步、跳读、共享额度、重连续读及跨文件双页，并检查读过后文或没有定位时仍可继续会话；结果写入 `dist/reading-tools-validation/`。脚本模拟会话完成事件，不调用模型服务；Chrome 路径可通过 `CHROME_PATH` 指定。
 

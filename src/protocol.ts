@@ -3,7 +3,7 @@ export const companionPreset = 'readest-companion';
 export const companionEndpoint = '/novel-reader/companion-bridge';
 export const companionRequestBodyLimit = 32 * 1024 * 1024;
 export const roundBookBudget = 30_000;
-export const novelToolNames = ['read_current', 'sync_reading', 'read_chapters', 'read_chapter_ids', 'novel_chapters', 'continue_reading'] as const;
+export const novelToolNames = ['read_current', 'sync_reading', 'read_chapters', 'search_book', 'novel_chapters', 'continue_reading'] as const;
 export type NovelToolName = typeof novelToolNames[number];
 
 export interface BookPoint {
@@ -40,6 +40,18 @@ export const isChapterId = (value: unknown): value is string =>
   typeof value === 'string' && /^ch_[a-f0-9]{16}$/.test(value);
 
 export interface ReadingSnapshot {
+  bookStructure?: 'standard' | 'multi_volume' | 'unnumbered_titles' | 'unsectioned';
+  readableChapters?: number;
+  totalChapters?: number;
+  totalChars?: number;
+  progress?: string;
+  previous_id?: string;
+  next_id?: string;
+  /** The next chapter before clipping, for turns with spoiler protection off. */
+  unrestrictedNextId?: string;
+  isLookingBack?: boolean;
+  /** Internal UTF-16 offsets used to measure gaps spanning several sections. */
+  sectionStarts?: number[];
   title: string;
   chapter: string;
   chapter_id?: string;
@@ -62,14 +74,22 @@ export interface ReadingSnapshot {
   selection?: { text: string; start?: BookPoint; end: BookPoint; ranges?: BookRange[] };
 }
 
-export type BookQuery =
-  | { kind: 'near'; before: number; after: number }
+export type ChapterQuery = (
   | { kind: 'chapter'; chapter_id: string }
   | { kind: 'range'; start_chapter_id: string; end_chapter_id: string }
   | { kind: 'ids'; chapter_ids: string[] }
   | { kind: 'numbers'; start: number; end: number; volume?: string }
-  | { kind: 'segments'; ranges: BookRange[] }
-  | { kind: 'contents'; query?: string; chapter_numbers?: number[]; volume?: string };
+  | { kind: 'relative'; from: number; to: number }
+  | { kind: 'title'; title_query: string }
+  | { kind: 'progress'; progress: number }
+) & { max_chars?: number };
+
+export type SearchQuery = { kind: 'search'; query: string | string[]; scope?: 'all' | 'current_chapter' | 'before_current';
+  max_matches?: number; context_chars?: number };
+export type BookQuery = ChapterQuery | SearchQuery
+  | { kind: 'near'; before: number; after: number; before_chars?: number; after_chars?: number }
+  | { kind: 'segments'; ranges: BookRange[]; max_chars?: number }
+  | { kind: 'contents'; query?: string; chapter_numbers?: number[]; volume?: string; mode?: 'chapters' | 'volumes'; around?: 'current' };
 
 export type BookToolQuery = BookQuery | { kind: 'sync' } | { cursor: string };
 
@@ -85,6 +105,8 @@ export interface BookChapter {
 }
 
 export interface BookExcerpt extends BookChapter {
+  progress?: string;
+  part_ids?: string[];
   coverage: 'full' | 'partial' | 'unavailable';
   text?: string;
   paragraphs?: [number, number];
@@ -94,11 +116,22 @@ export interface BookExcerpt extends BookChapter {
 }
 
 export interface BookResult {
+  warnings?: string[];
   status: 'ok' | 'partial' | 'blocked' | 'ambiguous' | 'not_found' | 'unavailable' | 'invalid_request' | 'invalid_cursor';
   chapters?: BookExcerpt[];
   contents?: BookChapter[];
-  candidates?: BookChapter[];
-  stopReason?: 'completed' | 'spoiler_limit' | 'batch_limit' | 'round_budget';
+  candidates?: (BookChapter & { preview: string })[];
+  other_matches?: Pick<BookChapter, 'chapter_id' | 'title' | 'volume_title'>[];
+  sample_chapters?: BookChapter[];
+  volumes?: { volume_title: string; volume_number?: number; chapter_count: number; first_chapter_id: string;
+    first_title: string; last_title: string; start_chapter_number?: number; end_chapter_number?: number }[];
+  matches?: (Pick<BookChapter, 'chapter_id' | 'title' | 'chapter_number' | 'volume_title'> & { progress: string; snippet: string })[];
+  returned_matches?: number;
+  /** Matches observed before stopping, a lower bound when match_limit_reached is true. */
+  total_matches?: number;
+  match_limit_reached?: boolean;
+  truncated_by_spoiler?: boolean;
+  stopReason?: 'completed' | 'spoiler_limit' | 'batch_limit' | 'round_budget' | 'max_chars';
   nextCursor?: string;
   message?: string;
   error?: NovelToolError;
@@ -112,6 +145,7 @@ export interface ReaderResult extends BookResult {
   next?: BookPoint;
   last?: BookPoint;
   deliveredRanges?: BookRange[];
+  skippedRanges?: BookRange[];
   resolvedRanges?: BookRange[];
   limits?: ('spoiler_limit' | 'round_budget')[];
 }
@@ -129,14 +163,16 @@ export interface BookRequest {
 export interface SyncState {
   baseline?: BookPoint;
   covered: BookRange[];
+  skipped?: BookRange[];
   last?: ReadingLocation;
   has_gaps?: boolean;
 }
 
-export type BookPoll = BookRequest | { type: 'sync-state'; state: SyncState };
+export type BookPoll = BookRequest | { type: 'sync-state'; state: SyncState } | { type: 'cancel-query'; id: string };
 
 export interface ReadTask {
   id: string;
+  issuedTurn?: number;
   owner: string;
   book: string;
   indexVersion: number;
@@ -155,7 +191,14 @@ export interface ReadingProvenance {
   owner?: string;
   turn?: number;
   cursor?: ReadTask;
-  sync?: { baseline: BookPoint; delivered: BookRange[]; target: BookPoint; last?: ReadingLocation };
+  sync?: { baseline: BookPoint; delivered: BookRange[]; skipped?: BookRange[]; target: BookPoint; last?: ReadingLocation };
+}
+
+export interface ReadingOrigin {
+  book: string;
+  owner: string;
+  indexVersion: number;
+  baseline: BookPoint;
 }
 
 export interface ReaderBook {

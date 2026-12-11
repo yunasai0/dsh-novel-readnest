@@ -133,6 +133,8 @@ describe('furthest reading position is independent of the discussion page', () =
     expect(current.reading?.start).toEqual({ section: 0, offset: 6 });
     expect(current.reading?.end).toEqual({ section: 1, offset: 4 });
     expect(current.visibleRanges).toEqual([{ start: { section: 0, offset: 6 }, end: { section: 1, offset: 4 } }]);
+    expect(current).toMatchObject({ bookStructure: 'unsectioned', readableChapters: 1, totalChars: 30,
+      progress: '46.7%', sectionStarts: [0, 10, 20], isLookingBack: false });
     const withQuote = await book.snapshot(quote);
     expect(withQuote.start).toEqual(quote.start);
     expect(withQuote.reading?.end).toEqual({ section: 1, offset: 4 });
@@ -146,6 +148,7 @@ describe('furthest reading position is independent of the discussion page', () =
     const snapshot = await book.snapshot();
     expect(snapshot.end).toEqual({ section: 0, offset: 3 });
     expect(snapshot.spoilerBoundary).toEqual({ section: 2, offset: 8 });
+    expect(snapshot.isLookingBack).toBe(true);
     book.close();
 
     const reopened = await reader();

@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import currentPersona from '@dsh-reader/personas/da-fei-yu.json';
 import previousPersona from '@dsh-reader/personas/da-fei-yu-v1.json';
+import v2 from '@dsh-reader/personas/da-fei-yu-v2.json';
 import { assembleNovelPrompt, defaultPersonaId, personaStorageKey, readNovelPersonaSettings } from '@dsh-reader/persona';
 
 beforeEach(() => localStorage.clear());
@@ -14,8 +15,17 @@ describe('built-in reading persona upgrade', () => {
     }));
     expect(readNovelPersonaSettings()).toEqual({ activeId: currentPersona.id, personas: [currentPersona] });
     expect(JSON.parse(localStorage.getItem(personaStorageKey)!)).toMatchObject({
-      builtInPersonasVersion: 2, personas: [currentPersona],
+      builtInPersonasVersion: 3, personas: [currentPersona],
     });
+  });
+
+  it('upgrades the exact v2 prompt and keeps a customized v2 prompt', () => {
+    expect(currentPersona.prompt).toContain('search_book');
+    expect(assembleNovelPrompt(currentPersona.prompt)).not.toContain('read_chapter_ids');
+    for (const persona of [v2, { ...v2, prompt: v2.prompt + '我的口吻' }, previousPersona]) {
+      localStorage.setItem(personaStorageKey, JSON.stringify({ activeId: v2.id, personas: [persona], builtInPersonasVersion: 2 }));
+      expect(readNovelPersonaSettings().personas).toEqual([persona === v2 ? currentPersona : persona]);
+    }
   });
 
   it.each([

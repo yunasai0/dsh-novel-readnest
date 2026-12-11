@@ -13,20 +13,13 @@ workerContext.onmessage = async (event: MessageEvent<TxtConverterWorkerRequest>)
 
   try {
     const converter = new TxtToEpubConverter();
-    const result = await converter.convert({ file, author, language, prefetchText,
+    const { file: epubFile, ...metadata } = await converter.convert({ file, author, language, prefetchText,
       onProgress: (payload) => workerContext.postMessage({ type: 'progress', payload } satisfies TxtConverterWorkerResponse),
     });
-    const epubBuffer = await result.file.arrayBuffer();
+    const epubBuffer = await epubFile.arrayBuffer();
     const response: TxtConverterWorkerResponse = {
       type: 'success',
-      payload: {
-        epubBuffer,
-        name: result.file.name,
-        bookTitle: result.bookTitle,
-        chapterCount: result.chapterCount,
-        language: result.language,
-        ...(result.prefetchedText ? { prefetchedText: result.prefetchedText } : {}),
-      },
+      payload: { epubBuffer, name: epubFile.name, ...metadata },
     };
     workerContext.postMessage(response, [epubBuffer]);
   } catch (error) {

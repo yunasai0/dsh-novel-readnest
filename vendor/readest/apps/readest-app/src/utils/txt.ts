@@ -2,9 +2,9 @@ import { partialMD5 } from './md5';
 import { getBaseFilename } from './path';
 import { detectLanguage } from './lang';
 import { configureZip } from './zip';
-import { createNewlineNormalizer, isProseHeading, splitMixedHeading } from './novelHeadings';
+import { chapterLineRegexps, createNewlineNormalizer, isProseHeading, parseHeadingStructure, splitChapterLines, splitMixedHeading } from './novelHeadings';
 import type { TxtConversionProgress } from './txt-worker-protocol';
-import { createTxtPrefetch } from './txt-prefetch';
+import { precomputeTxtSection, type PrecomputedNovelSection } from '../services/novel/sectionIndex';
 
 interface Metadata {
   bookTitle: string;
@@ -83,6 +83,7 @@ interface Chapter {
   // split off by the segment regex) are merged into the preceding detected
   // chapter instead of becoming bogus TOC entries. See issue #4063.
   detected?: boolean;
+  continuation?: boolean;
   printedContents?: boolean;
   headingRepair?: 'mixed';
 }
@@ -105,7 +106,7 @@ export interface ConversionResult {
   bookTitle: string;
   chapterCount: number;
   language: string;
-  prefetchedText?: Record<string, string>;
+  precomputedSections?: PrecomputedNovelSection[];
 }
 
 const zipWriteOptions = {
@@ -136,19 +137,20 @@ const escapeXml = (str: string) => {
     .replace(/'/g, '&apos;');
 };
 
-// Characters that can spell a chapter number after 第. Beyond the plain
-// 一二三…, 两/兩 is the colloquial "two" web novels use for hundreds
-// (第两百一十八章) and 壹贰叁… are the uppercase numerals of classical and formal
-// editions. A numeral style left out here does not merely lose its own
-// headings: its chapters glue into one oversized part that isGoodMatches
-// rejects, dropping the TOC for the entire book. See issue #6172.
-const CJK_NUMBER_DIGITS = '零〇一二两兩三四五六七八九十壹贰貳叁叄參肆伍陆陸柒捌玖拾0-9';
-const CJK_NUMBER_UNITS = '百千万萬佰仟';
-const CJK_NUMBER_CHARS = `${CJK_NUMBER_DIGITS}${CJK_NUMBER_UNITS}`;
-// Spaces as the heading split allows them (第一 卷), around a required numeral.
-const CJK_VOLUME_HEADING = new RegExp(
-  `第[ 　]*[${CJK_NUMBER_CHARS}][ 　${CJK_NUMBER_CHARS}]*(卷|本|册|冊|部)`,
-);
+const MAX_CHAPTER_CHARS = 100_000;
+
+/** Split only an oversized gap. Prefer its existing line breaks and keep UTF-16 pairs together. */
+function* splitLongBody(text: string) {
+  let start = 0;
+  while (text.length - start > MAX_CHAPTER_CHARS) {
+    const window = text.slice(start, start + MAX_CHAPTER_CHARS);
+    const newline = window.lastIndexOf('\n');
+    const end = start + (newline > 0 ? newline : window.length - Number(/[\uD800-\uDBFF]$/.test(window)));
+    yield text.slice(start, end);
+    start = newline > 0 ? end + 1 : end;
+  }
+  yield text.slice(start);
+}
 
 export class TxtToEpubConverter {
   public async convert(options: Txt2EpubOptions): Promise<ConversionResult> {
@@ -212,14 +214,14 @@ export class TxtToEpubConverter {
     chapters = this.collapsePrintedContents(chapters);
     txtContent = null;
 
-    const prefetch = createTxtPrefetch(options.prefetchText);
-    const blob = await this.createEpub(chapters, metadata, options.onProgress, prefetch.collect);
+    const precomputedSections: PrecomputedNovelSection[] | undefined = options.prefetchText ? [] : undefined;
+    const blob = await this.createEpub(chapters, metadata, options.onProgress, precomputedSections);
     return {
       file: new File([blob], fileName),
       bookTitle,
       chapterCount: chapters.length,
       language,
-      ...(prefetch.texts ? { prefetchedText: prefetch.texts } : {}),
+      ...(precomputedSections ? { precomputedSections } : {}),
     };
   }
 
@@ -280,14 +282,14 @@ export class TxtToEpubConverter {
     }
 
     chapters = this.collapsePrintedContents(chapters);
-    const prefetch = createTxtPrefetch(options.prefetchText);
-    const blob = await this.createEpub(chapters, metadata, options.onProgress, prefetch.collect);
+    const precomputedSections: PrecomputedNovelSection[] | undefined = options.prefetchText ? [] : undefined;
+    const blob = await this.createEpub(chapters, metadata, options.onProgress, precomputedSections);
     return {
       file: new File([blob], fileName),
       bookTitle,
       chapterCount: chapters.length,
       language,
-      ...(prefetch.texts ? { prefetchedText: prefetch.texts } : {}),
+      ...(precomputedSections ? { precomputedSections } : {}),
     };
   }
 
@@ -323,7 +325,7 @@ export class TxtToEpubConverter {
   private appendSegmentChapters(chapters: Chapter[], segmentChapters: Chapter[]): void {
     for (const chapter of segmentChapters) {
       const previous = chapters[chapters.length - 1];
-      if (!chapter.detected && previous?.detected) {
+      if (!chapter.detected && !chapter.continuation && previous?.detected) {
         previous.content += chapter.content.replace(/^<h[1-6][^>]*>[\s\S]*?<\/h[1-6]>/, '');
       } else {
         chapters.push(chapter);
@@ -634,31 +636,42 @@ export class TxtToEpubConverter {
     const trimmedSegment = sanitizedSegment.trim();
     if (!trimmedSegment) return [];
 
-    const chapterRegexps = this.createChapterRegexps(language);
-    let matches: string[] = [];
-    for (const chapterRegex of chapterRegexps) {
-      const tryMatches = trimmedSegment.split(chapterRegex);
-      if (this.isGoodMatches(tryMatches)) {
-        matches = this.joinAroundUndefined(tryMatches);
-        break;
+    const matches = this.matchChapters(trimmedSegment, language);
+
+    const segmentChapters: Chapter[] = [];
+    const appendBody = (chapter: Chapter, heading: string, body: string) => {
+      let first = true;
+      for (const chunk of splitLongBody(body)) {
+        const paragraph = `<p>${this.formatSegment(chunk)}</p>`;
+        if (first) {
+          chapter.content = heading + paragraph;
+          segmentChapters.push(chapter);
+          first = false;
+        } else {
+          segmentChapters.push({ title: String(chapterOffset + segmentChapters.length + 1),
+            content: paragraph, isVolume: false, detected: false, continuation: true });
+        }
       }
-    }
+    };
 
     if (matches.length === 0 && fallbackParagraphsPerChapter > 0) {
-      const chapters: Chapter[] = [];
       const paragraphs = trimmedSegment.split(/\n+/);
       const totalParagraphs = paragraphs.length;
       for (let i = 0; i < totalParagraphs; i += fallbackParagraphsPerChapter) {
         const chunks = paragraphs.slice(i, i + fallbackParagraphsPerChapter);
-        const formattedSegment = this.formatSegment(chunks.join('\n'));
-        const title = `${chapterOffset + chapters.length + 1}`;
-        const content = `<h2>${title}</h2><p>${formattedSegment}</p>`;
-        chapters.push({ title, content, isVolume: false, detected: false });
+        const title = String(chapterOffset + segmentChapters.length + 1);
+        appendBody({ title, content: '', isVolume: false, detected: false,
+          continuation: i > 0 && trimmedSegment.length > MAX_CHAPTER_CHARS }, `<h2>${title}</h2>`, chunks.join('\n'));
       }
-      return chapters;
+      return segmentChapters;
     }
 
-    const segmentChapters: Chapter[] = [];
+    if (matches[0]?.trim()) {
+      const initial = matches[0].trim();
+      const firstLine = initial.split('\n', 1)[0]!.trim();
+      const title = (firstLine.length > 16 ? initial.split(/[\n\s\p{P}]/u, 1)[0] : firstLine) || initial.slice(0, 16);
+      appendBody({ title: escapeXml(title.slice(0, 160)), content: '', isVolume: false, detected: false }, '<h3></h3>', initial);
+    }
     for (let j = 1; j < matches.length; j += 2) {
       let title = matches[j]?.trim() || '';
       let content = matches[j + 1]?.trim() || '';
@@ -672,39 +685,13 @@ export class TxtToEpubConverter {
       const mixed = splitMixedHeading(title);
       if (mixed) { title = mixed.title; content = mixed.body + '\n' + content; }
 
-      let isVolume = false;
-      if (language === 'zh') {
-        isVolume = CJK_VOLUME_HEADING.test(title);
-      } else {
-        isVolume = /\b(Part|Volume|Book)\b/i.test(title);
-      }
-
-      const headTitle = isVolume ? `<h1>${title}</h1>` : `<h2>${title}</h2>`;
-      const formattedSegment = this.formatSegment(content);
-      segmentChapters.push({
-        title: escapeXml(title),
-        content: `${headTitle}<p>${formattedSegment}</p>`,
-        isVolume,
-        detected: true,
-        ...(mixed ? { headingRepair: 'mixed' as const } : {}),
-      });
+      const parsed = parseHeadingStructure(title);
+      const isVolume = !!parsed.volumeTitle && !parsed.chapterHeading;
+      const tag = isVolume ? 'h1' : 'h2';
+      const escaped = escapeXml(title);
+      appendBody({ title: escaped, content: '', isVolume, detected: true,
+        ...(mixed ? { headingRepair: 'mixed' } : {}) }, `<${tag}>${escaped}</${tag}>`, content);
     }
-
-    if (matches[0] && matches[0].trim()) {
-      const initialContent = matches[0].trim();
-      const firstLine = initialContent.split('\n')[0]!.trim();
-      const segmentTitle =
-        (firstLine.length > 16 ? initialContent.split(/[\n\s\p{P}]/u)[0]!.trim() : firstLine) ||
-        initialContent.slice(0, 16);
-      const formattedSegment = this.formatSegment(initialContent);
-      segmentChapters.unshift({
-        title: escapeXml(segmentTitle),
-        content: `<h3></h3><p>${formattedSegment}</p>`,
-        isVolume: false,
-        detected: false,
-      });
-    }
-
     return segmentChapters;
   }
 
@@ -724,15 +711,7 @@ export class TxtToEpubConverter {
     const trimmedSegment = sanitizedSegment.trim();
     if (!trimmedSegment) return 0;
 
-    const chapterRegexps = this.createChapterRegexps(language);
-    let matches: string[] = [];
-    for (const chapterRegex of chapterRegexps) {
-      const tryMatches = trimmedSegment.split(chapterRegex);
-      if (this.isGoodMatches(tryMatches)) {
-        matches = this.joinAroundUndefined(tryMatches);
-        break;
-      }
-    }
+    const matches = this.matchChapters(trimmedSegment, language);
 
     if (matches.length === 0 && fallbackParagraphsPerChapter > 0) {
       const paragraphs = trimmedSegment.split(/\n+/);
@@ -779,100 +758,30 @@ export class TxtToEpubConverter {
     }, []);
   }
 
-  private isGoodMatches(matches: string[], maxLength: number = 100000): boolean {
-    const meaningfulParts = matches.filter((part) => part && part.trim().length > 0);
-    if (meaningfulParts.length <= 1) return false;
-
-    const hasLongParts = meaningfulParts.some((part) => part.length > maxLength);
-    return !hasLongParts;
+  private matchChapters(segment: string, language: string): string[] {
+    for (const regex of this.createChapterRegexps(language)) {
+      const parts = splitChapterLines(segment, regex);
+      if (this.isGoodMatches(parts)) return this.joinAroundUndefined(parts);
+    }
+    return [];
   }
 
-  private createChapterRegexps(language: string): RegExp[] {
-    const chapterRegexps: RegExp[] = [];
+  private isGoodMatches(matches: string[], maxLength = MAX_CHAPTER_CHARS): boolean {
+    if (matches.filter(part => part?.trim()).length <= 1) return false;
+    if (!matches.some(part => part?.length > maxLength)) return true;
+    // split() alternates heading and body after the preamble. A long preamble or one
+    // missing heading may coexist with a consistent run of authored chapters.
+    const bodies = matches.filter((_, i) => i > 0 && i % 2 === 0);
+    return bodies.length >= 2 && bodies.filter(body => body.length <= maxLength).length * 2 >= bodies.length;
+  }
 
-    if (language === 'zh') {
-      // 第N + unit, expressed as two explicit tiers that share the 第N prefix and
-      // the trailing boundary. They stay in ONE alternation (and so one split
-      // pass) on purpose: a segment often mixes chapter and volume headings (a
-      // volume wraps chapters), and the regexps array is a fallback chain — the
-      // first regex that splits "well enough" wins — so separate entries would
-      // recognize one tier and silently drop the other.
-      const cjkNumber = `第[ 　${CJK_NUMBER_DIGITS}][ 　${CJK_NUMBER_CHARS}]*`;
-      // Tier 1 — chapter units. Real headings; a title may attach directly
-      // (第一章天地初开) or after a separator.
-      const chapterUnit = String.raw`[章节節回讲講篇话話](?:[：:、 　\(\)0-9]*[^\n-]{0,36})`;
-      // Tier 2 — volume/measure-word units. These double as 量词 in prose
-      // (第一封信 "the first letter", 第四本书 "the fourth book"), so a title only
-      // counts when introduced by a separator (：:、, space, parens) or the line
-      // ends — never a bare noun directly after the unit. See issue #4658.
-      const volumeUnit = String.raw`[卷本册冊部封](?:[：:、 　\(\)][：:、 　\(\)0-9]*[^\n-]{0,36})?`;
-      const numberedHeading = String.raw`${cjkNumber}(?:${chapterUnit}|${volumeUnit})(?!\S)`;
-      const prefaceHeading = String.raw`(?:楔子|前言|简介|引言|序言|序章|总论|概论|后记|番外篇|番外|外传)(?:[：: 　][^\n-]{0,36})?(?!\S)`;
-      const englishHeading = String.raw`chapter[\s.]*[0-9]+(?:[：:. 　]+[^\n-]{0,50})?(?!\S)`;
-      chapterRegexps.push(
-        new RegExp(
-          String.raw`(?:^|\n)\s*((?:[☆★◇◆●○、·•※# ]*)` +
-            [numberedHeading, prefaceHeading, englishHeading].join('|') +
-            ')',
-          'gui',
-        ),
-      );
-      chapterRegexps.push(
-        new RegExp(
-          String.raw`(?:^|\n)\s*` +
-            '(' +
-            [
-              String.raw`[一二三四五六七八九十][零〇一二三四五六七八九十百千万]?[：:、 　][^\n-]{0,36}(?=\n|$)`,
-              String.raw`[0-9]+[^\n]{0,16}(?=\n|$)`,
-            ].join('|') +
-            ')',
-          'gu',
-        ),
-      );
-      return chapterRegexps;
-    }
-
-    const chapterKeywords = ['Chapter', 'Part', 'Section', 'Book', 'Volume', 'Act'];
-    const prefaceKeywords = [
-      'Prologue',
-      'Epilogue',
-      'Introduction',
-      'Foreword',
-      'Preface',
-      'Afterword',
-    ];
-
-    const numberPattern = String.raw`(?:\d+|(?:[IVXLCDM]{2,}|V|X|L|C|D|M)\b)`;
-    const dotNumberPattern = String.raw`\.\d{1,4}`;
-    const titlePattern = String.raw`[^\n]{0,50}`;
-
-    const normalChapterPattern = chapterKeywords
-      .map(
-        (k) =>
-          String.raw`${k}\s*(?:${numberPattern}|${dotNumberPattern})(?:[:.\-–—]?\s*${titlePattern})?`,
-      )
-      .join('|');
-
-    const prefacePattern = prefaceKeywords
-      .map((k) => String.raw`${k}(?:[:.\-–—]?\s*${titlePattern})?`)
-      .join('|');
-
-    const combinedPattern = String.raw`(?:^|\n)(${normalChapterPattern}|${prefacePattern})(?=\s|$)`;
-    chapterRegexps.push(new RegExp(combinedPattern, 'gi'));
-
-    // Second-tier: bare numbered headings like "1.1The Elements" or "1Building Data"
-    // Dotted numbers (1.1, 1.2.3) allow an optional space before the title.
-    // Single bare digits (1, 2) require the title to start immediately (no space)
-    // to avoid matching footnotes like "1 The Lisp...".
-    const numberedHeadingPattern = String.raw`(?:^|\n)(\d+\.\d+(?:\.\d+)* ?[A-Z][^\n]{0,80}|\d+[A-Z][^\n]{0,80})`;
-    chapterRegexps.push(new RegExp(numberedHeadingPattern, 'g'));
-
-    return chapterRegexps;
+  private createChapterRegexps(language: string) {
+    return chapterLineRegexps(language);
   }
 
   private async createEpub(chapters: Chapter[], metadata: Metadata,
     onProgress?: (progress: TxtConversionProgress) => void,
-    onEntry?: (name: string, text: string) => void): Promise<Blob> {
+    precomputedSections?: PrecomputedNovelSection[]): Promise<Blob> {
     onProgress?.({ completed: 0, total: chapters.length });
     await configureZip();
     const { BlobWriter, TextReader, ZipWriter } = await import('@zip.js/zip.js');
@@ -975,6 +884,10 @@ export class TxtToEpubConverter {
         ? chapter.content.replace(/^<h2>\d+<\/h2>/, '')
         : chapter.content;
       chapter.content = '';
+      const href = `OEBPS/chapter${i + 1}.xhtml`;
+      const headingAttr = chapter.printedContents ? 'contents' : chapter.detected === false ? 'generated' : 'detected';
+      const repairAttr = chapter.headingRepair ?? '';
+      precomputedSections?.push(precomputeTxtSection(href, body, headingAttr, repairAttr));
       const chapterContent = `<?xml version="1.0" encoding="UTF-8"?>
         <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">
         <html xmlns="http://www.w3.org/1999/xhtml" lang="${lang}" xml:lang="${lang}">
@@ -982,12 +895,11 @@ export class TxtToEpubConverter {
             <title>${chapter.title}</title>
             <link rel="stylesheet" type="text/css" href="../style.css"/>
           </head>
-          <body data-readest-txt-heading="${chapter.printedContents ? 'contents' : chapter.detected === false ? 'generated' : 'detected'}" data-readest-txt-heading-repair="${chapter.headingRepair ?? ''}">${body}</body>
+          <body data-readest-txt-heading="${headingAttr}" data-readest-txt-heading-repair="${repairAttr}">${body}</body>
         </html>`.trim();
 
-      onEntry?.(`OEBPS/chapter${i + 1}.xhtml`, chapterContent);
       await zipWriter.add(
-        `OEBPS/chapter${i + 1}.xhtml`,
+        href,
         new TextReader(chapterContent),
         zipWriteOptions,
       );

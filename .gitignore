@@ -1,5 +1,7 @@
 /docs/
 /dist/
+/.local/
+/.brv/
 vendor/readest/apps/readest-app/out/
 **/node_modules/
 **/.next/
