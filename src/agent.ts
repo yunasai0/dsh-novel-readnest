@@ -324,6 +324,7 @@ export function apply(ctx: AgentContext) {
   }, (args) => keysOnly(args, ['cursor']) && typeof args['cursor'] === 'string' && !!args['cursor'].trim() && args['cursor'].length <= 160
     ? { cursor: args['cursor'] } : undefined,
     '只传一个非空 cursor 字符串，原样复制上次返回值。没有游标时重新调用原来的读取工具，不要自行拼接。');
-  return installReadingToolPolicy(ctx, owned, scope =>
-    scope && restrictions.has(scope as Agent) ? selectedTool(scope as Agent) : undefined);
+  // A DSH 0.3 registry cannot query ctx.tools while resolving its own entries.
+  // The skill-change listener already keeps the session's exact grant current.
+  return installReadingToolPolicy(ctx, owned, scope => scope && restrictions.get(scope as Agent)?.tool);
 }

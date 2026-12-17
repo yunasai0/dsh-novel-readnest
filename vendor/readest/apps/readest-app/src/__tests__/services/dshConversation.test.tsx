@@ -46,7 +46,7 @@ async function openConversation(quote?: string) {
   const workspace = { archivedSessionIds: [], pinnedSessionIds: [] };
   const subscribe = () => () => {};
   const services: SessionServices = {
-    sessions: { create: vi.fn(async () => sessionId), retain: () => reference, refresh: vi.fn(), fork: vi.fn(),
+    sessions: { create: vi.fn(async () => sessionId), retain: vi.fn(() => reference), refresh: vi.fn(), fork: vi.fn(),
       list: { subscribe, getSnapshot: () => catalog } },
     workspaces: { list: { subscribe, getSnapshot: () => workspace }, archiveSession: vi.fn(),
       unarchiveSession: vi.fn(), pinSession: vi.fn(), unpinSession: vi.fn() },
@@ -73,10 +73,18 @@ async function openConversation(quote?: string) {
     });
     return result;
   }
-  return { send, submit, reference, face };
+  return { send, submit, reference, face, retain: services.sessions.retain };
 }
 
 describe('conversation remains available without reading admission', () => {
+  it('retains the DSH conversation feed for an existing book session until the panel closes', async () => {
+    const { retain, reference } = await openConversation();
+    expect(retain).toHaveBeenCalledWith(sessionId, expect.objectContaining({ facets: { conversation: true } }));
+    expect(reference.release).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '收起 AI 面板' }));
+    expect(reference.release).toHaveBeenCalledOnce();
+  });
+
   it('sends only the quote visible at submission and discards a stale implicit quote from an older frame', async () => {
     readerSnapshot = { ...snapshot, selection: { start: snapshot.start, end: snapshot.end, text: '上次划词的原文' } };
     const { submit } = await openConversation('这一段被明确引用');

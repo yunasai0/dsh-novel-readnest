@@ -17,7 +17,11 @@ export interface SkillHost {
   skills?: Registry;
   agentPresets?: { acquireScope(id: string): Promise<{ key: object; [Symbol.asyncDispose](): Promise<void> }> };
   workingDirectory?: { get(session: object): string };
-  tools?: { schemas(): { name: string }[]; get(name: string): ToolDefinition | undefined };
+  tools?: {
+    schemas?(): { name: string }[];
+    getAll?(): readonly ToolDefinition[];
+    get(name: string): ToolDefinition | undefined;
+  };
 }
 export interface BoundSkill { name: string; content: string; tool?: ToolDefinition; script?: ScriptEntry }
 const keyOf = (s: Summary) => createHash('sha256').update(JSON.stringify([
@@ -39,7 +43,8 @@ function drawingTool(tool: ToolDefinition | undefined) {
 export function installedSkills(ctx: SkillHost) {
   const seen = new Map<string, { def: ToolDefinition; id: string; revision: number }>();
   function imageTools() {
-    return (ctx.tools?.schemas() ?? []).flatMap(({ name }) => {
+    const entries = ctx.tools?.getAll?.() ?? ctx.tools?.schemas?.() ?? [];
+    return entries.flatMap(({ name }) => {
       const def = ctx.tools?.get(name);
       if (!def || !drawingTool(def)) return [];
       const old = seen.get(name);

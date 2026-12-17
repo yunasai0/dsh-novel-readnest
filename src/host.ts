@@ -28,7 +28,7 @@ interface HostContext {
     register(route: {
       kind: 'exact' | 'prefix';
       path: string;
-      handler(req: IncomingMessage, res: ServerResponse): Promise<void>;
+      handler(req: IncomingMessage, res: ServerResponse, peer?: object): Promise<void>;
     }): () => void;
   };
 }
@@ -119,11 +119,14 @@ export function apply(ctx: HostContext) {
     const bridge = createBookBridge((id) => ctx.agents.get(id)?.session, skills);
     ctx.provide('novelReader', bridge);
 
-    const handleReaderRequest = async (req: IncomingMessage, res: ServerResponse) => {
-      const admission = ctx.connection.admit(req);
-      if ('rejection' in admission) {
-        res.writeHead(admission.rejection).end();
-        return;
+    const handleReaderRequest = async (req: IncomingMessage, res: ServerResponse, peer?: object) => {
+      // DSH 0.3 authenticates the route before dispatch. Older hosts pass only req and res.
+      if (!peer) {
+        const admission = ctx.connection.admit(req);
+        if ('rejection' in admission) {
+          res.writeHead(admission.rejection).end();
+          return;
+        }
       }
 
       try {

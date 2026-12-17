@@ -53,37 +53,35 @@
 
 ## 安装
 
-兼容范围覆盖 DSH `0.2.1-rc.2` 起的 `0.2.1` 版本线，以及从 `0.2.2-rc.1` 起、低于 `0.3` 的版本。后续 `0.2.x` 候选版和补丁版无需逐个放行。插件包包含预构建模块与阅读页面，安装后由 DSH 直接加载。
+支持 DSH `0.2.1-rc.2` 起的 `0.2.1` 系列、`0.2.2-rc.1` 起的后续 `0.2.x` 版本，以及 `0.3.0-rc.2` 起的 `0.3.x` 版本。插件包包含预构建模块与阅读页面，安装后由 DSH 直接加载。
 
 ### DSH Web
 
 ```sh
-dsh plugin --profile web add "github:yunasai0/dsh-novel-readnest#v0.2.0-beta.19"
+dsh plugin --profile web add "github:yunasai0/dsh-novel-readnest#v0.2.0-beta.20"
 ```
 
 完成安装后，按 DSH 提示重启 Web 服务，刷新页面，从侧边栏「小说阅读」进入。
 
 ### DSH 桌面版
 
-`v0.2.0-beta.7` 已在 Windows 和 macOS 官方桌面版实测，可正常安装和使用。在「插件 → 添加插件」中填写下列 GitHub 地址，安装并启用。
+在「插件 → 添加插件」中填写下面的 GitHub 仓库地址，安装并启用。
 
 ```text
 https://github.com/yunasai0/dsh-novel-readnest
 ```
 
-也可以在添加插件时填写 Release 附件的下载地址。Web 与桌面版使用同一份通用包。
+也可以填写本版安装包的下载地址。Web 与桌面版使用同一份通用包。
 
 ```text
-https://github.com/yunasai0/dsh-novel-readnest/releases/download/v0.2.0-beta.19/dsh-novel-readnest-0.2.0-beta.19.tgz
+https://github.com/yunasai0/dsh-novel-readnest/releases/download/v0.2.0-beta.20/dsh-novel-readnest-0.2.0-beta.20.tgz
 ```
 
 下载与校验文件见 [Releases](https://github.com/yunasai0/dsh-novel-readnest/releases)。
 
 ### 升级到最新版本
 
-当前版本为 `v0.2.0-beta.19`。已安装用户可在插件管理中使用本版 Release 安装包更新。DSH Web 可执行上面的安装命令。更新后重启 DSH，再刷新阅读页面。
-
-更新后可在插件管理中确认版本为 `0.2.0-beta.19`。需要回滚到上一版时，可使用 [beta.18 安装包与校验文件](https://github.com/yunasai0/dsh-novel-readnest/releases/tag/v0.2.0-beta.18)。
+如果 DSH 更新后显示旧版插件「未运行」，请用上面的安装包地址更新到 `0.2.0-beta.20`，启用插件并重启 DSH。在插件管理中核对版本后，从「小说阅读」打开原书库。DSH `0.2.x` 用户如需回滚，可使用 [beta.19 安装包与校验文件](https://github.com/yunasai0/dsh-novel-readnest/releases/tag/v0.2.0-beta.19)。
 
 ### 手机和平板
 
@@ -141,6 +139,7 @@ continue_reading({"cursor":"返回的next_cursor"}) → 继续原任务
 | Windows DSH Web `0.2.2-rc.1` | 已验证安装、TXT 导入、打开正文和创建 AI 会话 |
 | Windows DSH Web `0.2.2-rc.2` | `v0.2.0-beta.10` 已验证兼容性检查、安装启动、TXT 导入、打开正文和创建书内 AI 会话；未调用模型服务 |
 | Windows DSH Web `0.2.2-rc.3` | `v0.2.0-beta.15` 已验证安装启动、TXT 导入、正文阅读、书内 AI 会话及工具隔离 |
+| Windows DSH Web `0.3.0-rc.2`、`0.3.0-rc.3` | `v0.2.0-beta.20` 已验证旧版升级、TXT 导入、书内会话、工具隔离和历史消息恢复。对话测试使用本地模拟模型服务。 |
 | Windows 官方桌面版 | `v0.2.0-beta.7` 已实测可正常安装和使用 |
 | macOS 官方桌面版 `0.2.2-rc.1` | `v0.2.0-beta.7` 已实测可正常安装和使用 |
 | 手机端 | 已在手机真机上验证可正常使用 |

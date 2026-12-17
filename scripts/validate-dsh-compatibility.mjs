@@ -42,8 +42,10 @@ try {
   const { engines, ...peerManifest } = manifest;
   // Later numbers here exercise range semantics. They need not be published DSH versions.
   const allowed = ['0.2.1-rc.2', '0.2.1-rc.5', '0.2.1', '0.2.2-rc.1', '0.2.2-rc.2', '0.2.2-rc.3',
-    '0.2.2-rc.50', '0.2.2', '0.2.3-rc.1', '0.2.5', '0.2.10-rc.1'];
-  const rejected = ['0.2.0', '0.2.1-rc.1', '0.2.2-alpha.3', '0.3.0-0', '0.3.0-rc.1', '0.3.0', '1.0.0'];
+    '0.2.2-rc.50', '0.2.2', '0.2.3-rc.1', '0.2.5', '0.2.10-rc.1',
+    '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.10', '0.3.0', '0.3.1'];
+  const rejected = ['0.2.0', '0.2.1-rc.1', '0.2.2-alpha.3', '0.3.0-0', '0.3.0-rc.1',
+    '0.4.0-0', '0.4.0-rc.1', '0.4.0', '1.0.0'];
   assert(engines?.dsh, 'The packaged plugin must declare a DSH range');
   for (const manifestToCheck of [manifest, peerManifest]) {
     for (const compatible of [version, ...allowed]) {
@@ -76,7 +78,11 @@ try {
   const initial = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(10000) });
   const cookie = initial.headers.getSetCookie().map(value => value.split(';', 1)[0]).join('; ');
   await initial.body?.cancel();
-  const library = await fetch(new URL('/novel-reader/library', url), {
+  const libraryUrl = new URL('/novel-reader/library', url);
+  const anonymous = await fetch(libraryUrl, { redirect: 'manual', signal: AbortSignal.timeout(10000) });
+  await anonymous.body?.cancel();
+  assert([401, 403].includes(anonymous.status), 'DSH must require authentication for the reader');
+  const library = await fetch(libraryUrl, {
     headers: { cookie }, redirect: 'manual', signal: AbortSignal.timeout(10000),
   });
   assert.equal(library.status, 200, 'DSH did not serve the installed plugin library');

@@ -32,7 +32,7 @@ type Source<T> = { getSnapshot(): T; subscribe(listener: () => void): () => void
 export interface SessionServices {
   sessions: {
     create(options: { agentPreset: string }): Promise<string>;
-    retain(id: string, options: { source: string }): SessionReference;
+    retain(id: string, options: { source: string; facets?: { conversation: true } }): SessionReference;
     refresh(): Promise<void>;
     fork(options: { sessionId: string; increaseTitle: boolean }): Promise<string>;
     list: Source<{ byId: Record<string, { title?: string; displayTitle?: string }> }>;
@@ -313,12 +313,17 @@ function NativeSession({
       };
     };
     const run = async () => {
+      // DSH 0.3 computes chat and trajectory rows only for references retaining this facet.
+      const retainConversation = () => services.sessions.retain(entry.id, {
+        source: 'novelCompanion',
+        facets: { conversation: true },
+      });
       try {
-        owned = services.sessions.retain(entry.id, { source: 'novelCompanion' });
+        owned = retainConversation();
       } catch {
         await services.sessions.refresh();
         if (signal.aborted) return;
-        owned = services.sessions.retain(entry.id, { source: 'novelCompanion' });
+        owned = retainConversation();
       }
       const { session } = await owned.ready;
       if (signal.aborted) return;

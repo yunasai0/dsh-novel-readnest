@@ -31,11 +31,19 @@ const ctx = new Context();
 let foreignCalls = 0, bookCalls = 0;
 const scopes = [];
 try {
-  await ctx.plugin(Prompt.default ?? Prompt.SystemPrompt, { includeHarnessIdentity: false }).await();
+  const SystemPrompt = Prompt.default ?? Prompt.SystemPrompt;
+  if (SystemPrompt.inject?.includes('sessionProjections')) {
+    const { SessionDataService } = await load('@deepseek-ai/dsh-session-data');
+    await ctx.plugin(SessionDataService).await();
+    await ctx.plugin((await load('@deepseek-ai/dsh-session-projection')).default).await();
+  }
+  await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false }).await();
   await ctx.plugin(Tools.default, {}).await();
-  const modern = typeof ctx.tools.setExecutor === 'function';
-  const Native = modern ? await load('@deepseek-ai/dsh-tool-executor-native') : undefined;
-  if (Native) await ctx.plugin(Native).await();
+  const registry = typeof ctx.tools.setRoot === 'function';
+  const batchExecution = registry || typeof ctx.tools.setExecutor === 'function';
+  const { ToolStep } = registry ? await load('@deepseek-ai/dsh-tools/pipeline') : {};
+  if (registry) await ctx.plugin(await load('@deepseek-ai/dsh-tool-registry-native')).await();
+  else if (batchExecution) await ctx.plugin(await load('@deepseek-ai/dsh-tool-executor-native')).await();
   let toolOwner;
   await ctx.inject(['tools', 'systemPrompt'], owner => { toolOwner = owner; }).await();
   const skills = new Map(), changes = new Set();
@@ -72,7 +80,7 @@ try {
   };
   const { agent, binding } = await createAgent('novel-session', presetKey);
   const { agent: normal } = await createAgent('ordinary-session');
-  const names = scope => ctx.tools.schemas(scope).map(tool => tool.name).sort();
+  const names = scope => (registry ? ctx.tools.getAll(scope) : ctx.tools.schemas(scope)).map(tool => tool.name).sort();
   const verifyCatalog = async subject => {
     assert.deepEqual(names(subject), expected);
     const assembly = await ctx.systemPrompt.assemble({ scope: subject, agent: subject });
@@ -94,15 +102,15 @@ try {
   assert(names(normal).includes('late_plugin_tool'));
 
   let call = 0;
-  const invoke = (subject, name, toolSet, args = {}) => modern
-    ? ctx.tools.execute({ agent: subject, toolSet, signal: AbortSignal.timeout(2000),
+  const invoke = (subject, name, step, args = {}) => batchExecution
+    ? ctx.tools.execute({ agent: subject, ...step, signal: AbortSignal.timeout(2000),
       calls: [{ type: 'tool-call', id: 'call-' + ++call, name, arguments: JSON.stringify(args) }] })
     : ctx.tools.execute({ agent: subject, signal: AbortSignal.timeout(2000),
       callId: 'call-' + ++call, name, arguments: args });
   for (const name of ['read_chapter_ids', 'foreign_search', 'foreign_terminal', 'late_plugin_tool', 'run_code', 'subagent', 'subagent_fork']) {
     assert.equal(ctx.tools.get(name, agent), undefined);
     const batch = await invoke(agent, name);
-    assert.equal((modern ? batch.results[0].result : batch).isError, true, name);
+    assert.equal((batchExecution ? batch.results[0].result : batch).isError, true, name);
   }
   assert.equal(foreignCalls, 0);
   await invoke(agent, 'read_current'); assert.equal(bookCalls, 1);
@@ -115,16 +123,18 @@ try {
   }));
   const removeExtra = scopedFixture('local_example');
   const removeCollision = scopedFixture('read_current');
-  const step = modern ? await ctx.tools.resolve({ agent, signal: AbortSignal.timeout(2000),
-    modelSelection: { provider: 'validation', model: 'validation' } }) : undefined;
+  const step = {};
+  if (registry) step.toolStep = ToolStep.capture(ctx.tools, agent);
+  else if (batchExecution) step.toolSet = await ctx.tools.resolve({ agent, signal: AbortSignal.timeout(2000),
+    modelSelection: { provider: 'validation', model: 'validation' } });
   try {
-    const assembly = await ctx.systemPrompt.assemble({ scope: agent, agent, toolSet: step });
+    const assembly = await ctx.systemPrompt.assemble({ scope: agent, agent, ...step });
     assert.deepEqual(assembly.tools.map(tool => tool.name).sort(), expected.filter(name => name !== 'read_current'));
     assert(!JSON.stringify(assembly).includes('UNRELATED_PLUGIN_DESCRIPTION'));
     await invoke(agent, 'local_example', step); await invoke(agent, 'read_current', step);
     assert.equal(bookCalls, 1); assert.equal(foreignCalls, 0);
   } finally {
-    step?.dispose(); removeCollision(); removeExtra();
+    step.toolSet?.dispose(); removeCollision(); removeExtra();
   }
   await verifyCatalog(agent);
   await invoke(normal, 'foreign_search'); assert.equal(foreignCalls, 1);
@@ -167,7 +177,7 @@ try {
     assert.deepEqual(allowed.tools.map(t => t.name).sort(), [...expected, scriptName].sort());
     assert.equal(allowed.contexts.find(c => c.name === 'novel-reader-selected-skill')?.text, instructions);
     const batch = await invoke(agent, scriptName, undefined, { prompt });
-    const result = modern ? batch.results[0].result : batch;
+    const result = batchExecution ? batch.results[0].result : batch;
     assert.equal(result.isError, false, JSON.stringify(result));
     assert.equal(images, 1);
     assert(result.content.some(p => p.type === 'image' && p.attachment?.attachmentId === 'a'.repeat(64)));
@@ -183,7 +193,7 @@ try {
   assert.deepEqual(names(agent), names(normal));
   await invoke(agent, 'foreign_terminal'); assert.equal(foreignCalls, 2);
 
-  console.log(JSON.stringify({ status: 'passed', runtime, modernExecutor: modern, novelTools: expected,
+  console.log(JSON.stringify({ status: 'passed', runtime, registry, batchExecution, novelTools: expected,
     selectedSkillIsolated: true, dedicatedImageToolVerified: true, scriptImageAttachmentVerified: true,
     externalToolsHidden: true, guessedCallsBlocked: true, lateRegistrationHidden: true,
     resumedSessionIsolated: true, ordinarySessionsUnaffected: true, presetSwitchCleanup: true }));

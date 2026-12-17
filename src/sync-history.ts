@@ -1,8 +1,14 @@
-import { appendPluginRecord, Session } from '@deepseek-ai/dsh-session';
+import * as sessionApi from '@deepseek-ai/dsh-session';
 import type { ReadTask, ReadingLocation, ReadingOrigin, ReadingProvenance, SyncState } from './protocol.js';
 import { compareBookPoints, isBookPoint } from './reading-progress.js';
 import { mergeBookRanges, validBookRange } from './reading-ranges.js';
 import { novelEventData, snapshotLabel, type NovelSession } from './reading-history.js';
+
+// DSH 0.3 moved the live Session and its record writer into dsh-session-store.
+// Resolve both from the same host module so resumed sessions pass the identity check.
+const storeModule: string = '@deepseek-ai/dsh-session-store';
+const { appendPluginRecord, Session }: Pick<typeof sessionApi, 'appendPluginRecord' | 'Session'> =
+  'appendPluginRecord' in sessionApi ? sessionApi : await import(storeModule);
 
 type Delivery = { seq: number; source: ReadingProvenance; parent?: string };
 export const originRecord = 'plugin:readest-companion/sync-origin';
